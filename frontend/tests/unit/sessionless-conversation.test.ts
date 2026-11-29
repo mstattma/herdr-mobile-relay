@@ -1,10 +1,13 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { tick } from 'svelte';
 import ConversationHistory from '$components/ConversationHistory.svelte';
 import * as cache from '$lib/conversation-cache';
 import { relayStore } from '$lib/store';
 import { targetRefForAgent } from '$lib/resource-id';
-import type { Agent } from '$lib/types';
+import { securityState } from '$lib/security';
+import type { Agent, ConversationPage } from '$lib/types';
+import { deferred } from '../support/relay';
 
 const agent: Agent = {
   relay_id: 'start', relay_label: 'Start', raw_pane_id: 'pane', pane_id: 'start::pane',
@@ -13,6 +16,7 @@ const agent: Agent = {
 };
 
 beforeEach(() => {
+  securityState.update((state) => ({ ...state, locked: false }));
   vi.spyOn(performance, 'now').mockReturnValue(100_000);
   relayStore.connections.set(new Map([[agent.relay_id, {
     status: 'connected', capabilities: ['conversation_history'], inventory: { state: 'ready', stale: false },
@@ -27,13 +31,15 @@ beforeEach(() => {
 
 afterEach(() => {
   relayStore.connections.set(new Map());
+  securityState.update((state) => ({ ...state, locked: false }));
   vi.restoreAllMocks();
 });
 
 describe('sessionless OpenCode conversation', () => {
   it('shows a real start state without history requests, subscriptions, cache, or a fake successful page', async () => {
     const onInitialPage = vi.fn();
-    render(ConversationHistory, { agent, onInitialPage });
+    const ondetails = vi.fn();
+    render(ConversationHistory, { agent, onInitialPage, ondetails });
     expect(screen.getByText('No conversation started yet.')).toBeVisible();
     expect(screen.getByLabelText('Prompt')).toHaveAttribute('placeholder', 'Type your first prompt…');
     await waitFor(() => expect(relayStore.readPane).toHaveBeenCalledWith(agent, true, 30));
@@ -42,6 +48,10 @@ describe('sessionless OpenCode conversation', () => {
     expect(cache.getConversationPreview).not.toHaveBeenCalled();
     expect(cache.putConversationPreview).not.toHaveBeenCalled();
     expect(onInitialPage).not.toHaveBeenCalled();
+    const details = screen.getByRole('button', { name: 'Session details' });
+    expect(details).toHaveAttribute('aria-haspopup', 'dialog');
+    await fireEvent.click(details);
+    expect(ondetails).toHaveBeenCalledOnce();
   });
 
   it('keeps guarded submission and does not raw-send when the native agent is not ready', async () => {
@@ -77,5 +87,41 @@ describe('sessionless OpenCode conversation', () => {
     await waitFor(() => expect(screen.getByText('History read failed')).toBeVisible());
     expect(screen.queryByText('No conversation started yet.')).not.toBeInTheDocument();
     expect(onInitialPage).not.toHaveBeenCalled();
+  });
+
+  it.each(['hidden', 'locked'] as const)('pauses newly discovered history when the app becomes %s', async (state) => {
+    const pending = deferred<ConversationPage>();
+    vi.mocked(relayStore.getConversationHistory).mockReturnValueOnce(pending.promise);
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const onInitialPage = vi.fn();
+    const view = render(ConversationHistory, { agent, onInitialPage });
+    const discovered = { ...agent, agent_session_id: 'native-session', conversation_history_available: true };
+    await view.rerender({ agent: discovered });
+    expect(relayStore.getConversationHistory).toHaveBeenCalledOnce();
+    const signal = vi.mocked(relayStore.getConversationHistory).mock.calls[0][1]?.signal;
+    expect(signal?.aborted).toBe(false);
+    if (state === 'hidden') {
+      visibility.mockReturnValue('hidden');
+      await fireEvent(document, new Event('visibilitychange'));
+    } else {
+      securityState.update((current) => ({ ...current, locked: true }));
+      await tick();
+    }
+    expect(signal?.aborted).toBe(true);
+    pending.resolve({ available: false, reason: 'Stale response', entries: [], hasMore: false, total: 0 });
+    await pending.promise;
+    await tick();
+    expect(onInitialPage).not.toHaveBeenCalled();
+    if (state === 'hidden') {
+      visibility.mockReturnValue('visible');
+      await fireEvent(document, new Event('visibilitychange'));
+    } else {
+      securityState.update((current) => ({ ...current, locked: false }));
+      await tick();
+    }
+    await waitFor(() => expect(onInitialPage).toHaveBeenCalledOnce());
+    expect(relayStore.getConversationHistory).toHaveBeenCalledTimes(2);
+    expect(relayStore.getConversationHistory).toHaveBeenLastCalledWith(discovered, expect.anything());
+    expect(screen.queryByText('Stale response')).not.toBeInTheDocument();
   });
 });

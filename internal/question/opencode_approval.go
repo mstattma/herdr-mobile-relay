@@ -3,6 +3,8 @@ package question
 import (
 	"regexp"
 	"strings"
+
+	"github.com/0cv/herdr-mobile-relay/internal/textutil"
 )
 
 // OpenCode renders permission requests (including those raised by subagent
@@ -309,7 +311,7 @@ func openCodeDialogPrompt(lines []string) (string, string) {
 	if runes := []rune(prompt); len(runes) > openCodeDialogMaxPrompt {
 		prompt = string(runes[:openCodeDialogMaxPrompt])
 	}
-	return prompt, compact(command, 240)
+	return prompt, textutil.Compact(command, 240)
 }
 
 // openCodeFocusedButton maps each button label to the background it is drawn

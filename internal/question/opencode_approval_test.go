@@ -380,6 +380,79 @@ func TestOpenCodeQuestionExcludesSidebar(t *testing.T) {
 			if !reflect.DeepEqual(updated.Interaction, interaction) {
 				t.Fatalf("sidebar update changed the question: before=%+v after=%+v", interaction, updated.Interaction)
 			}
+			live, reliable := ClassifyLive(screen("Another account: usage 63%"), "opencode")
+			if !reliable || live.Kind != AttentionQuestion || !reflect.DeepEqual(live.Interaction, interaction) {
+				t.Fatalf("live question differs: %+v (reliable=%t)", live, reliable)
+			}
 		})
+	}
+}
+
+func TestClassifyLiveOpenCodePermissionFollowups(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		screen string
+	}{
+		{"permission", subagentPermissionScreen(0)},
+		{"moved focus", subagentPermissionScreen(2)},
+		{"always allow", ocScreen(
+			ocRow("△ Always allow"),
+			ocRow("- /work/example/*"),
+			ocBlank(),
+			ocButtons([]string{"Confirm", "Cancel"}, 1, ocHorizontalFooter),
+		)},
+		{"reject", ocScreen(
+			ocRow("△ Reject permission"),
+			ocRow("Tell OpenCode what to do differently"),
+			ocBlank(),
+			ocRow("enter confirm  esc cancel"),
+		)},
+		{"empty question", emptyQuestionScreen()},
+		{"empty question with stock footer", strings.Join([]string{
+			ocRow("Confirm"),
+			ocBlank(),
+			ocRow("Review"),
+			ocBlank(),
+			"┃" + strings.Repeat(" ", 30) + "/work/example",
+			"┃  ⇆ tab  enter submit  esc dismiss",
+			"┃" + strings.Repeat(" ", 30) + "• OpenCode 1.18.29",
+		}, "\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := Classify(tc.screen, "opencode")
+			got, reliable := ClassifyLive(tc.screen, "opencode")
+			if !reliable || got.Kind != AttentionApproval || want.Kind != AttentionApproval {
+				t.Fatalf("classification = %+v (reliable=%t), want %+v", got, reliable, want)
+			}
+			if got.Prompt != want.Prompt || got.Command != want.Command ||
+				!reflect.DeepEqual(got.Options, want.Options) ||
+				got.ApprovalFocus != want.ApprovalFocus || got.ApprovalNavigation != want.ApprovalNavigation ||
+				ApprovalFingerprint(got) == "" || ApprovalFingerprint(got) != ApprovalFingerprint(want) {
+				t.Fatalf("live approval differs: got %+v, want %+v", got, want)
+			}
+			for target := range got.Options {
+				if !reflect.DeepEqual(ApprovalKeys(got, target), ApprovalKeys(want, target)) {
+					t.Fatalf("live approval keys differ for target %d", target)
+				}
+			}
+			for _, tail := range []string{"New output", ocRow("New output"), ocRow("Ask anything... \"Next task\"")} {
+				stale, ok := ClassifyLive(tc.screen+"\n"+tail, "opencode")
+				if !ok || stale.Kind != "" {
+					t.Fatalf("accepted superseded dialog: %+v (reliable=%t)", stale, ok)
+				}
+			}
+		})
+	}
+}
+
+func TestClassifyLiveOpenCodeRejectsIncompletePermission(t *testing.T) {
+	for _, screen := range []string{
+		subagentPermissionScreen(-1),
+		ocScreen(ocButtons([]string{"Allow once", "Allow always", "Reject"}, 0, ocHorizontalFooter)),
+		ocScreen(ocRow("△ Permission required"), ocRow("Read /work/example")),
+	} {
+		if got, reliable := ClassifyLive(screen, "opencode"); !reliable || got.Kind != "" {
+			t.Fatalf("accepted incomplete dialog: %+v (reliable=%t)", got, reliable)
+		}
 	}
 }

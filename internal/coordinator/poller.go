@@ -30,6 +30,8 @@ type Poller struct {
 	wakeup             chan struct{}
 	eventReconnectWait func(context.Context) bool
 	onInventoryChange  func() error
+	onReconcile        func(bool)
+	onTopologyCommit   func()
 	enrich             func(context.Context, []*AgentState)
 	hostname           string
 	topologyRetries    int
@@ -46,13 +48,15 @@ func NewPoller(client backend.Backend, state *State, interval time.Duration, log
 		hostname = hostname[:idx]
 	}
 	return &Poller{
-		client:             client,
-		state:              state,
-		interval:           interval,
-		wakeup:             make(chan struct{}, 1),
-		eventReconnectWait: waitForEventReconnect,
-		logger:             logger,
-		hostname:           hostname,
+		client:   client,
+		state:    state,
+		interval: interval,
+		wakeup:   make(chan struct{}, 1),
+		eventReconnectWait: func(ctx context.Context) bool {
+			return contextDelay(ctx, idlePollInterval) == nil
+		},
+		logger:   logger,
+		hostname: hostname,
 	}
 }
 
@@ -61,6 +65,11 @@ func NewPoller(client backend.Backend, state *State, interval time.Duration, log
 // after the operation that caused the signal has completed.
 func (p *Poller) SetOnInventoryChange(fn func() error) {
 	p.onInventoryChange = fn
+}
+
+func (p *Poller) SetPostCommit(onReconcile func(bool), onTopology func()) {
+	p.onReconcile = onReconcile
+	p.onTopologyCommit = onTopology
 }
 
 func (p *Poller) SetHostname(hostname string) {
@@ -107,7 +116,7 @@ func (p *Poller) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-p.wakeup:
-			stopPollTimer(timer)
+			timer.Stop()
 			if ctx.Err() != nil {
 				return
 			}
@@ -115,7 +124,7 @@ func (p *Poller) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			resetPollTimer(timer, p.nextPollInterval())
+			timer.Reset(p.nextPollInterval())
 		case <-timer.C:
 			if ctx.Err() != nil {
 				return
@@ -124,7 +133,7 @@ func (p *Poller) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			resetPollTimer(timer, p.nextPollInterval())
+			timer.Reset(p.nextPollInterval())
 		}
 	}
 }
@@ -142,6 +151,9 @@ func (p *Poller) poll(ctx context.Context) {
 		}
 		p.recordPollFailure()
 		p.state.MarkInventoryFailure(err)
+		if p.onReconcile != nil {
+			p.onReconcile(false)
+		}
 		p.notifyInventoryChange()
 		p.logger.Warn("inventory poll failed", "error", err)
 		return
@@ -154,6 +166,9 @@ func (p *Poller) poll(ctx context.Context) {
 		}
 		p.recordPollFailure()
 		p.state.MarkInventoryFailure(err)
+		if p.onReconcile != nil {
+			p.onReconcile(false)
+		}
 		p.notifyInventoryChange()
 		p.logger.Warn("workspace inventory poll failed", "error", err)
 		return
@@ -183,6 +198,9 @@ func (p *Poller) poll(ctx context.Context) {
 		return
 	}
 	p.topologyRetries = 0
+	if p.onReconcile != nil {
+		p.onReconcile(true)
+	}
 	p.notifyInventoryChange()
 	p.logger.Debug("inventory committed", "agents", len(agents), "topology", p.state.TopologyGeneration())
 }
@@ -231,8 +249,8 @@ func (p *Poller) agentsFromTopology(panes []herdr.Pane, tabs []herdr.Tab) []*Age
 			Cwd:             pane.Cwd,
 			Project:         project,
 			Host:            p.hostname,
-			Session:         pane.Session,
-			SessionKind:     pane.SessionRaw.Kind,
+			Session:         pane.Session.Value,
+			SessionKind:     pane.Session.Kind,
 			ActivitySeq:     pane.StateChangeSeq,
 			PaneRevision:    pane.Revision,
 			ScrollMaxOffset: pane.Scroll.MaxOffsetFromBottom,
@@ -337,22 +355,14 @@ func (p *Poller) commitEventTopology(ctx context.Context, topology herdr.Topolog
 	// streak while required polling fetches are failing.
 	p.consecutiveFailures.Store(0)
 	p.state.CommitTopology(agents, topology.Workspaces, baseRevision)
+	if p.onTopologyCommit != nil {
+		p.onTopologyCommit()
+	}
 	p.notifyInventoryChange()
 	p.logger.Debug("event inventory committed", "agents", len(agents), "workspaces", len(topology.Workspaces), "topology", p.state.TopologyGeneration())
 }
 
-func waitForEventReconnect(ctx context.Context) bool {
-	timer := time.NewTimer(idlePollInterval)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func (p *Poller) handleTopologyStale(_ ...map[string]any) {
+func (p *Poller) handleTopologyStale() {
 	p.topologyRetries++
 	if p.topologyRetries <= maxImmediateTopologyPolls {
 		p.Wake()
@@ -386,20 +396,6 @@ func (p *Poller) recordPollFailure() {
 func (p *Poller) resetPollFailures() {
 	p.pollRetryFailures = 0
 	p.consecutiveFailures.Store(0)
-}
-
-func stopPollTimer(timer *time.Timer) {
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
-}
-
-func resetPollTimer(timer *time.Timer, delay time.Duration) {
-	stopPollTimer(timer)
-	timer.Reset(delay)
 }
 
 // currentInterval keeps the reconcile poll slow while the event stream is

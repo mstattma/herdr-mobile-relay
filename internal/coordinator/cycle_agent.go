@@ -2,8 +2,10 @@ package coordinator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/0cv/herdr-mobile-relay/internal/herdr"
@@ -13,7 +15,7 @@ import (
 )
 
 func CycleAgentEligible(agent *AgentState) bool {
-	if agent == nil || !strings.EqualFold(strings.TrimSpace(agent.Agent), "opencode") || agent.Interaction != nil || agent.QuestionLayout || len(agent.Options) != 0 {
+	if agent == nil || !strings.EqualFold(strings.TrimSpace(agent.Agent), "opencode") || agent.Interaction != nil || agent.ProbePending || len(agent.Options) != 0 {
 		return false
 	}
 	if agent.AttentionKind != "" && agent.AttentionKind != question.AttentionChat {
@@ -24,22 +26,33 @@ func CycleAgentEligible(agent *AgentState) bool {
 	return agent.Status == "idle" || agent.Status == "done" || agent.Status == "working" || agent.Status == "blocked" && agent.AttentionKind == question.AttentionChat
 }
 
-func (d *Dispatcher) HandleCycleAgent(ctx context.Context, message map[string]any, admitted func()) *CommandResult {
+func (d *Dispatcher) HandleCycleAgent(ctx context.Context, inbound protocol.Inbound, admitted func()) *CommandResult {
 	const action = "cycle_agent"
-	ctx = context.WithValue(ctx, admissionContextKey{}, admitted)
 	if admitted != nil {
+		admitted = sync.OnceFunc(admitted)
 		defer admitted()
 	}
-	inbound, err := protocol.DecodeMap(message)
 	reject := func() *CommandResult {
 		return &CommandResult{RequestID: inbound.RequestID, Action: action, PaneID: inbound.PaneID, Phase: "not_started", Error: "Agent cycling requires a current normal OpenCode prompt"}
 	}
-	if err != nil || inbound.PaneID == "" || inbound.Target == nil {
+	if inbound.Invalid || inbound.Type != action || inbound.PaneID == "" || inbound.Target == nil {
+		return reject()
+	}
+	raw := inbound.Raw
+	if len(raw) == 0 {
+		var err error
+		raw, err = json.Marshal(inbound)
+		if err != nil {
+			return reject()
+		}
+	}
+	var message map[string]json.RawMessage
+	if json.Unmarshal(raw, &message) != nil || message == nil {
 		return reject()
 	}
 	for key := range message {
 		switch key {
-		case "type", "action", "protocol", "request_id", "action_id", "target", "pane_id", "server_session_id", "client_id", "_server_received_at", "_server_sequence":
+		case "type", "protocol", "request_id", "action_id", "target", "pane_id", "server_session_id", "client_id":
 		default:
 			return reject()
 		}
@@ -63,16 +76,13 @@ func (d *Dispatcher) HandleCycleAgent(ctx context.Context, message map[string]an
 	if herdr.CheckDispatch(ctx) != nil {
 		return reject()
 	}
-	receivedAt := time.Now()
-	if raw, ok := message["_server_received_at"].(string); ok {
-		if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-			receivedAt = parsed
-		}
+	receivedAt := inbound.ReceivedAt
+	if receivedAt.IsZero() {
+		receivedAt = time.Now()
 	}
-	if sequence := uint64Value(message["_server_sequence"]); sequence != 0 {
-		ctx = context.WithValue(ctx, receiptContextKey{}, CommandID(sequence))
-	}
-	return d.schedule(ctx, ScheduleOptions{Command: d.command(ctx, receivedAt, inbound.RequestID, CommandCycleAgent, inbound.PaneID, commandDeadline, nil)}, EffectFunc(func(effectCtx context.Context, token WorkerToken) EffectResult {
+	req := d.newCommandRequest(receivedAt, inbound.RequestID, inbound.PaneID, inbound, admitted)
+	req.receipt = CommandID(inbound.ReceiptSequence)
+	return d.schedule(ctx, req, ScheduleOptions{Command: d.command(req, action, commandDeadline)}, EffectFunc(func(effectCtx context.Context, token WorkerToken) EffectResult {
 		if herdr.CheckDispatch(effectCtx) != nil {
 			return EffectResult{Result: reject()}
 		}
@@ -91,7 +101,7 @@ func (d *Dispatcher) HandleCycleAgent(ctx context.Context, message map[string]an
 			}
 			return EffectResult{Result: d.failErr(inbound.RequestID, action, inbound.PaneID, err)}
 		}
-		d.recordActivity(action, "completed", "Agent cycle key sent", inbound.PaneID, inbound.RequestID)
+		d.activities.record(action, "completed", "Agent cycle key sent", inbound.PaneID, inbound.RequestID)
 		return EffectResult{Result: &CommandResult{RequestID: inbound.RequestID, Action: action, PaneID: inbound.PaneID, OK: true, Phase: "sent", Data: map[string]any{"sent": true}}}
 	}))
 }

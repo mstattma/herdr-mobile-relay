@@ -1,3 +1,4 @@
+import { isAuthenticationSecret, isAuthenticationVersion, isInvitationId } from './device-auth';
 import { canRendezvous, RELAY_ID_LENGTH } from './gateway-credentials';
 import type { RelayConfig } from './types';
 
@@ -7,7 +8,6 @@ export const THEME_KEY = 'herdr_theme';
 // whole-interface size without resetting users.
 export const INTERFACE_SIZE_KEY = 'herdr_terminal_font_size';
 export const PROMPT_MAX_LINES_KEY = 'herdr_prompt_max_lines';
-export const LEGACY_FONT_KEY = 'herdr_home_font_size';
 export const TERMINAL_HISTORY_KEY = 'herdr_terminal_history_lines';
 export const TERMINAL_REFRESH_KEY = 'herdr_terminal_refresh_ms';
 export const TERMINAL_RESIZE_SESSION_KEY = 'herdr_terminal_resize_session';
@@ -18,9 +18,7 @@ export const DEVICE_LOCK_KEY = 'herdr_require_device_unlock';
 export const DEVICE_CREDENTIAL_KEY = 'herdr_device_unlock_credential';
 export const PUSH_ENABLED_KEY = 'herdr_push_enabled';
 export const PUSH_FINISHED_KEY = 'herdr_push_finished';
-export const PUSH_CLIENT_KEY = 'herdr_push_client_id';
 export const PUSH_VAPID_KEY_PREFIX = 'herdr_push_vapid_key_';
-export const HANDLED_NOTIFICATION_ACTIONS_KEY = 'herdr_handled_notification_actions';
 export const DEFAULT_AGENT_VIEW_KEY = 'herdr_default_agent_view';
 export const PANE_AGENT_VIEW_OVERRIDES_KEY = 'herdr_pane_agent_view_overrides';
 export const HIDDEN_SERVERS_KEY = 'herdr_hidden_servers';
@@ -206,11 +204,11 @@ function isRelayId(value: unknown): value is string {
 }
 
 function isRendezvousKey(value: unknown): value is string {
-  return typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
+  return isAuthenticationSecret(value);
 }
 
-export function loadRelayConfigs(storage: Storage = localStorage): RelayConfig[] {
-  const raw = storage.getItem(RELAYS_KEY);
+export function loadRelayConfigs(): RelayConfig[] {
+  const raw = localStorage.getItem(RELAYS_KEY);
   if (raw) {
     try {
       const parsed: unknown = JSON.parse(raw);
@@ -222,22 +220,14 @@ export function loadRelayConfigs(storage: Storage = localStorage): RelayConfig[]
           .map(normalizeRelayConfig);
       }
     } catch {
-      // Fall through to the legacy single-relay keys.
+      return [];
     }
   }
-  const url = storage.getItem('herdr_relay_url') || '';
-  if (!url) return [];
-  const relay = normalizeRelayConfig({
-    url,
-    token: storage.getItem('herdr_relay_token') || '',
-    label: relayLabelFromUrl(url),
-  });
-  storage.setItem(RELAYS_KEY, JSON.stringify([relay]));
-  return [relay];
+  return [];
 }
 
-export function saveRelayConfigs(relays: RelayConfig[], storage: Storage = localStorage): void {
-  storage.setItem(RELAYS_KEY, JSON.stringify(relays));
+export function saveRelayConfigs(relays: RelayConfig[]): void {
+  localStorage.setItem(RELAYS_KEY, JSON.stringify(relays));
 }
 export interface QuickSetupInvitation {
   id: string;
@@ -264,10 +254,9 @@ export function quickSetupInvitation(locationValue: Pick<Location, 'hash'>): Qui
   const version = Number(params.get('invite_version'));
   const expiresAt = Number(params.get('invite_expires'));
   if (
-    !/^[A-Za-z0-9_-]{16,128}$/.test(id)
-    || !/^[A-Za-z0-9_-]{43}$/.test(secret)
-    || !Number.isSafeInteger(version)
-    || version < 1
+    !isInvitationId(id)
+    || !isAuthenticationSecret(secret)
+    || !isAuthenticationVersion(version)
     || !Number.isSafeInteger(expiresAt)
     || expiresAt < 1
   ) return null;
@@ -282,6 +271,9 @@ export function quickSetupConfig(locationValue: Pick<Location, 'hash' | 'protoco
   if (token.length < 16 || token.length > 512) return null;
   if (!['http:', 'https:'].includes(locationValue.protocol)) return null;
   const label = (params.get('label') || 'This computer').trim().slice(0, 48) || 'This computer';
+  const configuredRelay = params.get('relay');
+  const relayOrigin = configuredRelay === null ? null : safeSocketOrigin(configuredRelay, locationValue.protocol);
+  if (configuredRelay !== null && !relayOrigin) return null;
   const configuredGateways = params.get('gateways');
   // `gateway=` was never part of a public phone-app release. Reject it rather
   // than silently treating an incomplete gateway link as a direct relay link.
@@ -302,13 +294,7 @@ export function quickSetupConfig(locationValue: Pick<Location, 'hash' | 'protoco
     if (!isRelayId(gatewayRelayId) || !isRendezvousKey(rendezvousKey)) return null;
     return { ...config, gatewayRelayId, rendezvousKey };
   }
-  const configuredRelay = params.get('relay');
-  let url = `${locationValue.protocol === 'https:' ? 'wss:' : 'ws:'}//${locationValue.host}`;
-  if (configuredRelay) {
-    const origin = safeSocketOrigin(configuredRelay, locationValue.protocol);
-    if (!origin) return null;
-    url = origin;
-  }
+  const url = relayOrigin ?? `${locationValue.protocol === 'https:' ? 'wss:' : 'ws:'}//${locationValue.host}`;
   return { label, url, token: invitation ? '' : token };
 }
 
@@ -317,6 +303,11 @@ export function shouldRetainSetupFragment(
   standalone: boolean | undefined,
 ): boolean {
   return standalone === false && quickSetupConfig(locationValue) !== null;
+}
+
+export function isIosBrowserTab(standalone: boolean | undefined, userAgent: string, maxTouchPoints = 0): boolean {
+  return standalone === false && (/\b(?:iPhone|iPad|iPod)\b/iu.test(userAgent)
+    || (/\bMacintosh\b/iu.test(userAgent) && maxTouchPoints > 1));
 }
 
 /**
@@ -330,10 +321,8 @@ export function shouldDeferPairingConnection(
   userAgent: string,
   maxTouchPoints = 0,
 ): boolean {
-  if (standalone !== false) return false;
-  if (!quickSetupInvitation(locationValue) && !quickSetupConfig(locationValue)?.token) return false;
-  return /\b(?:iPhone|iPad|iPod)\b/iu.test(userAgent)
-    || (/\bMacintosh\b/iu.test(userAgent) && maxTouchPoints > 1);
+  return isIosBrowserTab(standalone, userAgent, maxTouchPoints)
+    && Boolean(quickSetupInvitation(locationValue) || quickSetupConfig(locationValue)?.token);
 }
 
 export function importQuickSetup(
@@ -383,6 +372,13 @@ export function importQuickSetup(
     paired: invitation ? true : existing?.paired,
   });
   return existing ? relays.map((relay) => (relay.id === existing.id ? next : relay)) : [...relays, next];
+}
+
+export function runningAsInstalledApp(): boolean {
+  return Boolean(
+    window.matchMedia?.('(display-mode: standalone)').matches
+    || navigator.standalone === true,
+  );
 }
 
 declare const __APP_PROTOCOL_VERSION__: number;

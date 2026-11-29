@@ -87,7 +87,7 @@ func (r *openCodeReader) metadata(ctx context.Context, database, sessionID strin
 			query = `WITH chosen AS (` + query + ` AND (EXISTS(SELECT 1 FROM session_message WHERE session_id=` + id + ` LIMIT 1) OR NOT EXISTS(SELECT 1 FROM session WHERE id=` + id + `))) SELECT * FROM chosen UNION ALL ` + selectRow("session") + ` AND NOT EXISTS(SELECT 1 FROM chosen)`
 		}
 	}
-	raw, code := runSQLiteJSON(ctx, r.queryExec(), database, query+" LIMIT 1;", 32*1024)
+	raw, code := runSQLiteJSON(ctx, r.executor, database, query+" LIMIT 1;", 32*1024)
 	if code != "" {
 		return SessionMetadata{}, code
 	}
@@ -111,7 +111,7 @@ func (r *Reader) OpenCodeSessionDetails(ctx context.Context, sessionID string) S
 		return details
 	}
 	details.Title, details.CWD = metadata.Title, metadata.CWD
-	raw, code := runSQLiteJSON(ctx, r.openCode.queryExec(), metadata.database,
+	raw, code := runSQLiteJSON(ctx, r.openCode.executor, metadata.database,
 		`SELECT name FROM sqlite_master WHERE type='table' AND name='todo' LIMIT 1;`, 1024)
 	var tables []struct{ Name string }
 	if code != "" || json.Unmarshal(raw, &tables) != nil {
@@ -123,7 +123,7 @@ func (r *Reader) OpenCodeSessionDetails(ctx context.Context, sessionID string) S
 		return details
 	}
 	query := fmt.Sprintf(`SELECT substr(content,1,1024) AS content,substr(status,1,32) AS status,substr(priority,1,32) AS priority FROM todo WHERE session_id=CAST(X'%s' AS TEXT) ORDER BY position LIMIT 100;`, hex.EncodeToString([]byte(sessionID)))
-	raw, code = runSQLiteJSON(ctx, r.openCode.queryExec(), metadata.database, query, 256*1024)
+	raw, code = runSQLiteJSON(ctx, r.openCode.executor, metadata.database, query, 256*1024)
 	var todos []SessionTodo
 	if code != "" || json.Unmarshal(raw, &todos) != nil {
 		details.Reason = "source_unavailable"

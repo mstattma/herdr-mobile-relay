@@ -3,6 +3,8 @@ package question
 import (
 	"regexp"
 	"strings"
+
+	"github.com/0cv/herdr-mobile-relay/internal/textutil"
 )
 
 var (
@@ -26,7 +28,7 @@ func OpenCodeCyclePrompt(text string) bool {
 	if len(text) > 128*1024 {
 		return false
 	}
-	lines := strings.Split(ansiPattern.ReplaceAllString(strings.ReplaceAll(text, "\r", ""), ""), "\n")
+	lines := strings.Split(textutil.StripANSI(strings.ReplaceAll(text, "\r", "")), "\n")
 	if len(lines) > 256 {
 		return false
 	}

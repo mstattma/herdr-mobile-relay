@@ -2,7 +2,7 @@
 
 This is the public [mstattma fork](https://github.com/mstattma/herdr-mobile-relay)
 of [0cv/herdr-mobile-relay](https://github.com/0cv/herdr-mobile-relay).
-The `mst` branch currently carries **0.25.0+mst.2**. See
+The `mst` branch currently carries **0.27.0+mst.1**. See
 [Fork Builds](docs/mst.md) for local build instructions and the patch list.
 The setup and update instructions below describe upstream releases; installing
 an upstream update replaces the fork's changes. Upstream update notices remain
@@ -14,15 +14,15 @@ Control agents from the [Herdr](https://herdr.dev) TUI, herdr-app or herdr-core
 from your phone. Each Linux or macOS computer runs its own relay; the phone
 connects to them and merges every agent into one installable web app.
 
-**Current version:** [`0.25.0`](https://github.com/0cv/herdr-mobile-relay/releases/tag/v0.25.0) · [Changelog](CHANGELOG.md)
+**Current version:** [`0.27.0`](https://github.com/0cv/herdr-mobile-relay/releases/tag/v0.27.0) · [Changelog](CHANGELOG.md)
 
 > [!IMPORTANT]
 > Native Windows is not supported. WSL2 may work but is not tested.
 
 > [!WARNING]
-> 0.20.0 replaces the shared relay key with per-device credentials and a new
-> encrypted transport. It cannot be installed through the phone updater:
-> [upgrade the relay manually and pair every phone again](docs/updates.md#upgrading-from-v0191).
+> Installs older than 0.20.0 must be uninstalled before installing this version.
+> Install the relay again using the steps below, then pair every phone again;
+> the phone updater cannot cross this encrypted-transport boundary.
 
 ## Get started in two minutes
 
@@ -98,7 +98,7 @@ Control herdr-app and herdr-core (`hc`) agents from your phone through a second
 relay, shown as `<hostname> (core)` beside the Herdr TUI relay.
 Tested with herdr-core **0.1.18** and herdr-app **0.1.13** (also **0.1.12**).
 
-- Available: agents, status, screens, prompts, keys, secrets, start/stop/clear/restart,
+- Available: agents, status, screens, prompts, keys, secrets, start/stop/clear,
   tab and workspace rename and reorder, and **Resize Session**.
 - **Conversation** supports Pi, Claude Code, Codex, Cursor, Omp, OpenCode, Hermes,
   Qoder, agy, Grok and Kimi, with the session setup described in the guide.
@@ -108,16 +108,19 @@ Tested with herdr-core **0.1.18** and herdr-app **0.1.13** (also **0.1.12**).
 
 If you use the Herdr TUI, the setup menu above sets up the TUI relay, the core
 relay, or both, and each QR says which computer it adds. Without the TUI,
-download `install.sh` from this repository at tag `v0.25.0` and run
-`sh install.sh 0.25.0`; it downloads and verifies the release bundle and prints
+download `install.sh` from this repository at tag `v0.27.0` and run
+`sh install.sh 0.27.0`; it downloads and verifies the release bundle and prints
 the command that opens the same menu. Core pairs over Tailscale or Cloudflare;
 see the [core guide](docs/herdr-core.md).
 
 ## What you get
 
+**[Try the demo](https://demo.herdr-mobile.dev)** in your browser with sample
+data and scripted replies. No setup required.
+
 | Agents | Terminal | Pairing |
 | --- | --- | --- |
-| <img src="images/home.jpeg" alt="Agents grouped by workspace and worktree across computers" width="260"> | <img src="images/terminal.jpeg" alt="Mobile terminal with Copy, Speak, attachments, and terminal keys" width="260"> | <img src="images/devices-qr.jpeg" alt="One-use device invitation shown as a QR code" width="260"> |
+| <img src="images/home.jpeg" alt="Atlas and Birch workspaces, including the fix/one worktree, below a pinned test approval and rollout question" width="260"> | <img src="images/terminal.jpeg" alt="OpenCode terminal showing sample file reads and test results above the prompt and terminal keys" width="260"> | <img src="images/devices-qr.jpeg" alt="Reader invitation preview with a QR code labelled Herdr demo, not a setup link" width="260"> |
 
 - Monitor and control agents across several computers, grouped by status and
   Herdr workspace, with agents that need input pinned on top.

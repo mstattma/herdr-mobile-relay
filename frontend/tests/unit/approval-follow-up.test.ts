@@ -12,7 +12,7 @@ const agent = (fingerprint: string): Agent => ({
   cwd: '/fixture', attention_kind: 'approval', approval_fingerprint: fingerprint, event_id: 'event-1',
 } as Agent);
 
-type Internals = { agentsValue: Agent[]; reconcileResponding(): void };
+type Internals = { agentsValue: Agent[]; reconcileResponding(previous: Agent[]): void };
 const internals = relayStore as unknown as Internals;
 
 afterEach(() => {
@@ -25,7 +25,7 @@ it('keeps waiting while the answered dialog is still shown', () => {
   vi.useFakeTimers();
   internals.agentsValue = [agent('first')];
   relayStore.markResponding('follow-up::pane', 'first');
-  internals.reconcileResponding();
+  internals.reconcileResponding([agent('first')]);
   expect(get(relayStore.responding).has('follow-up::pane')).toBe(true);
 });
 
@@ -34,6 +34,15 @@ it('stops waiting as soon as a follow-up dialog replaces the answered one', () =
   internals.agentsValue = [agent('first')];
   relayStore.markResponding('follow-up::pane', 'first');
   internals.agentsValue = [agent('confirmation')];
-  internals.reconcileResponding();
+  internals.reconcileResponding([agent('first')]);
   expect(get(relayStore.responding).has('follow-up::pane')).toBe(false);
+});
+
+it('stops waiting if the pane target changes even when its approval fingerprint is unchanged', () => {
+  vi.useFakeTimers();
+  const previous = agent('first');
+  internals.agentsValue = [{ ...previous, generation: 2 }];
+  relayStore.markResponding(previous.pane_id, 'first');
+  internals.reconcileResponding([previous]);
+  expect(get(relayStore.responding).has(previous.pane_id)).toBe(false);
 });

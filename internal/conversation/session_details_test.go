@@ -2,7 +2,6 @@ package conversation
 
 import (
 	"context"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,15 +21,7 @@ INSERT INTO session VALUES('ses_other','/work/other','Other title',2,'opencode')
 
 func detailsSQL(t *testing.T, path, sql string) {
 	t.Helper()
-	binary, err := exec.LookPath("sqlite3")
-	if err != nil {
-		t.Skip("sqlite3 unavailable for fixture creation")
-	}
-	command := exec.Command(binary, path)
-	command.Stdin = strings.NewReader(sql)
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("fixture SQL: %v: %s", err, output)
-	}
+	execTestSQL(t, path, sql)
 }
 
 type metadataQueryRecorder struct {
@@ -54,7 +45,7 @@ INSERT INTO todo VALUES('ses_detail',1,'First','in_progress','high');
 INSERT INTO message VALUES('msg1','ses_detail',1,'HISTORY_SECRET');`)
 	t.Setenv(agentroots.OpenCodeListEnv, root)
 	r := NewReader(t.TempDir())
-	recorder := &metadataQueryRecorder{Executor: r.openCode.queryExec()}
+	recorder := &metadataQueryRecorder{Executor: r.openCode.executor}
 	r.openCode.executor = recorder
 	metadata, code := r.OpenCodeMetadata(context.Background(), "ses_detail")
 	if code != "" || metadata.Title != "Native title" || metadata.CWD != "/work/native" || metadata.SessionID != "ses_detail" {

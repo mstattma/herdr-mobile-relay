@@ -21,7 +21,7 @@ func (b *Browser) readGrokNative(ctx context.Context, request BrowseRequest, cur
 	}
 	projection, revision, digest, end, err := captureGrokUpdates(ctx, location, cursor)
 	if ctx.Err() != nil {
-		return browseFailure(true, "request_cancelled", "History request was cancelled.", browseErrorFor("request_cancelled", "History request was cancelled.", true)), nil
+		return browseRequestCancelled(), nil
 	}
 	if errors.Is(err, errGrokSourceChanged) || err == nil && cursor.Revision != "" && cursor.Revision != revision {
 		return nativeFailure("source_changed", changed), nil
@@ -34,10 +34,6 @@ func (b *Browser) readGrokNative(ctx context.Context, request BrowseRequest, cur
 		return nativeFailure("invalid_cursor", "This history cursor is invalid for the requested conversation."), nil
 	}
 	cursor.RangeEnd, cursor.RangeDigest = strconv.FormatInt(end, 10), digest
-	page := b.nativePage(request.Scope, entries, hasMore, projection.Corrupt > 0, total, "", revision, cursor)
-	if page.Available {
-		page.Diagnostics.CorruptRecords = max(page.Diagnostics.CorruptRecords, projection.Corrupt)
-		page.Diagnostics.OversizedRecords += projection.Oversized
-	}
-	return page, nil
+	diagnostics := BrowseDiagnostics{CorruptRecords: projection.Corrupt, OversizedRecords: projection.Oversized}
+	return b.nativePage(request, entries, hasMore, false, diagnostics, total, "", revision, cursor), nil
 }

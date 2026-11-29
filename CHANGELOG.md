@@ -31,6 +31,8 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Read OpenCode 2.4 assistant text and tool calls from separate message-part
+  rows, while preserving existing inline history and message pagination.
 - Keep OpenCode sidebar text out of questions and answer descriptions when
   wrapped dialog text leaves only a narrow gap before the sidebar.
 - Keep OpenCode's TUI resize protection while allowing explicitly advertised
@@ -67,6 +69,110 @@ project follows [Semantic Versioning](https://semver.org/).
   just answered.
 - Keep every frame of an app error report readable by dropping the origin and
   asset hash from stack frames.
+
+## [0.27.0] - 2026-11-23
+
+### Added
+
+- Use Home, End, Page Up and Page Down from the phone's Arrow keys menu to
+  move through terminal output. Update the relay to see the new keys.
+- Pin supported live questions and approvals even when Herdr reports the agent
+  as idle, so the phone can show the choices instead of announcing a completion
+  while the agent still needs an answer.
+- Review recorded file edits on your phone in Full history. Supported tool cards
+  show the requested additions and removals alongside the tool's result.
+- Scan a computer’s setup QR code from inside the app to pair without going
+  through Safari on iPhone and iPad (#54).
+- Tap printed workspace file paths in Conversation or Terminal to open a
+  read-only preview at the referenced line. No relay update is needed.
+
+### Changed
+
+- An approval or question alert can reach a previously unreachable phone for
+  up to 24 hours, depending on the push provider. An answered or replaced
+  request can be withdrawn before the phone reconnects. With an updated app
+  and relay, the newer alert for an agent also replaces one already on screen.
+- Tap an approval or question notification for up to 48 hours, as long as the
+  original request is still current. The tap opens the agent without approving
+  or replying.
+- Tapping a terminal key briefly flashes it instead of showing a status line
+  that pushed the terminal up and back down. Armed modifiers stay highlighted,
+  screen readers still announce each key, and a failed send still shows a
+  notification.
+
+### Fixed
+
+- When the Herdr TUI is stopped, the phone now tells you to start it with
+  `herdr` instead of showing a generic inventory error.
+
+## [0.26.1] - 2026-11-19
+
+### Added
+
+- Try the phone app in your browser with sample computers and scripted agent
+  replies, without installing or pairing a relay.
+
+## [0.26.0] - 2026-11-18
+
+### Changed
+
+- The relay now starts even if old push keys or subscriptions cannot be parsed.
+  If push notifications stop after updating, turning Push Notifications off and
+  on in Settings restores them.
+- Interface sizes saved before 0.10.0 and never changed now reset to the
+  default. Sizes saved by newer app builds are unchanged.
+- Relay status and `/healthz` now report `gateway.stun.mapped` as a single address
+  string instead of an array, or an empty string before discovery succeeds.
+- Relay rows in Settings now use the same wording as the update screen while an
+  update is scheduled, verifying or installing.
+- A hand-edited `relay.env` value that refers to another variable with `$` is
+  now rejected by the update and event-hook paths, with an error naming the
+  key. Literal plain, single-quoted and double-quoted values work as before.
+
+### Fixed
+
+- When loading conversation history stops after its two-minute limit, the status
+  line now always shows why, instead of sometimes staying on "Loading
+  conversation context…" or showing nothing.
+- The README in a generated gateway bundle now names the current setup menu path
+  to an already running gateway.
+- Cloudflare setup links, status, and hostname changes now read quoted tunnel
+  hostnames and trailing comments correctly. Hostname changes also accept pasted
+  HTTPS or WebSocket URLs and reject invalid domain labels before routing.
+- Empty conversations now show their explanation once instead of repeating it
+  above the message list.
+- Failed commands now keep the correct action name in results and activity,
+  including prompts rejected because their agent session changed.
+- Release bundles now include `relay/rotate-token.sh`, so the documented
+  key-rotation command works from an installed release.
+- Self-hosted gateways deployed with the generated Compose bundle now honor
+  `HERDR_GATEWAY_MAX_RELAYS` and `HERDR_GATEWAY_MAX_CLIENTS` from `.env`, so
+  operators can change the gateway-wide connection limits.
+- Clearing activity history no longer leaves the relay stuck when the clear
+  fails; the phone now gets the failure result.
+- Stable setup and hostname changes no longer leave a temporary folder behind
+  each time they finish.
+
+### Removed
+
+- `HERDR_SQLITE_BACKEND` and the external `sqlite3` backend. Conversation history
+  always uses the SQLite driver built into the relay; no `sqlite3` command is needed.
+- Support for upgrading installs older than 0.20.0. Uninstall them before
+  installing this version, then pair every phone again.
+
+## [0.25.1] - 2026-11-10
+
+### Fixed
+
+- Claude Code questions can be answered from the phone in a named session, or
+  while the task list is showing. The name in the input rule and the task panel
+  under it hid the question, so the agent showed as blocked with nothing to
+  answer (#155).
+- omp asks render as tappable cards again when the TUI status bar or extension
+  output sits below the dialog (#153).
+- Reading older history of a long, active conversation no longer fails with a
+  storage-limit error after repeated reads; the relay now frees space held by
+  older, unused copies. (#157)
 
 ## [0.25.0] - 2026-11-05
 
@@ -2080,7 +2186,11 @@ Version 0.22.5 was withdrawn; this release skips its version and asset generatio
 - Release pane-size leases when their WebSocket owner disappears, preventing a
   laptop terminal from remaining narrowed.
 
-[Unreleased]: https://github.com/0cv/herdr-mobile-relay/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/0cv/herdr-mobile-relay/compare/v0.27.0...HEAD
+[0.27.0]: https://github.com/0cv/herdr-mobile-relay/compare/v0.26.1...v0.27.0
+[0.26.1]: https://github.com/0cv/herdr-mobile-relay/compare/v0.26.0...v0.26.1
+[0.26.0]: https://github.com/0cv/herdr-mobile-relay/compare/v0.25.1...v0.26.0
+[0.25.1]: https://github.com/0cv/herdr-mobile-relay/compare/v0.25.0...v0.25.1
 [0.25.0]: https://github.com/0cv/herdr-mobile-relay/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/0cv/herdr-mobile-relay/compare/v0.23.5...v0.24.0
 [0.23.5]: https://github.com/0cv/herdr-mobile-relay/compare/v0.23.4...v0.23.5

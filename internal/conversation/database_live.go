@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/0cv/herdr-mobile-relay/internal/agentkind"
 	"github.com/0cv/herdr-mobile-relay/internal/sqliteexec"
 )
 
@@ -28,6 +29,7 @@ type DatabaseWatch struct {
 	scope           BrowseScope
 	path            string
 	format          string
+	parts           bool
 	revision        string
 	watermark       int64
 	latestTimestamp float64
@@ -52,14 +54,14 @@ type databaseLiveRow struct {
 }
 
 func (b *Browser) NewDatabaseWatch(scope BrowseScope) *DatabaseWatch {
-	if normalizedAgent(scope.Provider) != "opencode" && !isHermesAgent(scope.Provider) {
+	if kind := agentkind.Of(scope.Provider); kind != agentkind.OpenCode && kind != agentkind.Hermes {
 		return nil
 	}
 	return &DatabaseWatch{browser: b, scope: scope, loaded: make(map[string][32]byte), completed: make(map[string][32]byte)}
 }
 
 func databaseEntryHash(entry Entry) [32]byte {
-	raw, _ := json.Marshal(entry)
+	raw, _ := json.Marshal(storeProjection(entry))
 	return sha256.Sum256(raw)
 }
 
@@ -129,9 +131,9 @@ func (w *DatabaseWatch) observe(page BrowsePage, replace bool) {
 
 func (w *DatabaseWatch) executor() sqliteexec.Executor {
 	if w.format == "hermes" {
-		return w.browser.reader.hermes.queryExec()
+		return w.browser.reader.hermes.executor
 	}
-	return w.browser.reader.openCode.queryExec()
+	return w.browser.reader.openCode.executor
 }
 
 func (w *DatabaseWatch) query(ctx context.Context, query string, result any) string {
@@ -149,10 +151,30 @@ func (w *DatabaseWatch) query(ctx context.Context, query string, result any) str
 
 func (w *DatabaseWatch) indexed(ctx context.Context, query, table, column string) bool {
 	var plans []struct {
+		Parent int    `json:"parent"`
 		Detail string `json:"detail"`
 	}
 	if w.query(ctx, "EXPLAIN QUERY PLAN "+query, &plans) != "" {
 		return false
+	}
+	// The correlated split-part read must seek by message and stream ordinal
+	// order before LIMIT, rather than scan or sort an unbounded part collection.
+	if table == "m" && w.format == "v2" && w.parts {
+		partParent := -1
+		for _, plan := range plans {
+			if strings.HasPrefix(plan.Detail, "SEARCH p ") &&
+				(strings.Contains(plan.Detail, "(message_id=?") || strings.Contains(plan.Detail, " AND message_id=?")) {
+				partParent = plan.Parent
+			}
+		}
+		if partParent < 0 {
+			return false
+		}
+		for _, plan := range plans {
+			if plan.Parent == partParent && strings.Contains(plan.Detail, "TEMP B-TREE") {
+				return false
+			}
+		}
 	}
 	for _, plan := range plans {
 		if strings.HasPrefix(plan.Detail, "SEARCH "+table+" ") && (strings.Contains(plan.Detail, "("+column+"=?)") || column == "id" && strings.Contains(plan.Detail, "(rowid=?)")) {
@@ -191,7 +213,7 @@ func (w *DatabaseWatch) highwater(ctx context.Context) (int64, string) {
 func (w *DatabaseWatch) source(ctx context.Context) string {
 	var databases []string
 	var code string
-	hermes := isHermesAgent(w.scope.Provider)
+	hermes := agentkind.Of(w.scope.Provider) == agentkind.Hermes
 	if hermes {
 		if !safeSessionID(w.scope.SessionID) {
 			return "invalid_session"
@@ -208,6 +230,7 @@ func (w *DatabaseWatch) source(ctx context.Context) string {
 	}
 	for _, database := range databases {
 		w.path = database
+		w.parts = false
 		formats := []string{"hermes"}
 		if !hermes {
 			stamp, ok := openCodeStamp(database)
@@ -215,6 +238,7 @@ func (w *DatabaseWatch) source(ctx context.Context) string {
 			if layoutCode != "" {
 				return layoutCode
 			}
+			w.parts = layout.parts
 			formats = nil
 			if layout.v2 {
 				formats = append(formats, "v2")
@@ -395,7 +419,7 @@ func (w *DatabaseWatch) entries(ctx context.Context) ([]Entry, []string, string)
 		Parts string `json:"parts"`
 		Seq   int64  `json:"seq"`
 	}
-	parts, data, order := "'[]'", "data", "time_created,id"
+	parts, partsData, data, order := "'[]'", "'[]'", "data", "time_created,id"
 	partLimit := min(databaseLiveParts+1, databaseLiveRows/len(w.loaded))
 	if w.format == "v1" {
 		if partLimit < 2 {
@@ -408,6 +432,12 @@ func (w *DatabaseWatch) entries(ctx context.Context) ([]Entry, []string, string)
 		parts = fmt.Sprintf("(SELECT json_group_array(json_object('part_id',id,'part_data',data)) FROM (SELECT id,data FROM part WHERE message_id=m.id LIMIT %d))", partLimit)
 	} else {
 		data, order = "data", "seq"
+		if w.parts {
+			if partLimit < 2 {
+				return nil, nil, "output_limit"
+			}
+			partsData = fmt.Sprintf("(SELECT json_group_array(data) FROM (SELECT p.data FROM session_part AS p WHERE p.message_id=m.id AND p.session_id=m.session_id AND m.type='assistant' ORDER BY p.ordinal LIMIT %d))", partLimit)
+		}
 	}
 	messageType, seq := "''", "0"
 	if w.format == "v2" {
@@ -420,7 +450,7 @@ func (w *DatabaseWatch) entries(ctx context.Context) ([]Entry, []string, string)
 		return nil, nil, "query_failed"
 	}
 	index := "\"" + strings.ReplaceAll(indexes[0].Name, "\"", "\"\"") + "\""
-	query := fmt.Sprintf("SELECT id AS message_id,time_created,%s AS message_data,%s AS message_type,%s AS parts,%s AS seq FROM %s AS m INDEXED BY %s WHERE id IN (%s) AND session_id=%s ORDER BY %s LIMIT %d", data, messageType, parts, seq, table, index, strings.Join(ids, ","), databaseSQLText(w.scope.SessionID), order, databaseLiveLoaded+1)
+	query := fmt.Sprintf("SELECT id AS message_id,time_created,%s AS message_data,%s AS message_type,%s AS parts,%s AS parts_data,%s AS seq FROM %s AS m INDEXED BY %s WHERE id IN (%s) AND session_id=%s ORDER BY %s LIMIT %d", data, messageType, parts, partsData, seq, table, index, strings.Join(ids, ","), databaseSQLText(w.scope.SessionID), order, databaseLiveLoaded+1)
 	if !w.indexed(ctx, query, "m", "id") {
 		return nil, nil, "query_failed"
 	}
@@ -428,8 +458,19 @@ func (w *DatabaseWatch) entries(ctx context.Context) ([]Entry, []string, string)
 		return nil, nil, code
 	}
 	flat := make([]openCodeRow, 0, len(rows))
+	partRows := 0
 	for _, row := range rows {
 		if w.format == "v2" {
+			if w.parts {
+				var parts []string
+				if json.Unmarshal([]byte(row.PartsData), &parts) != nil {
+					return nil, nil, "source_corrupt"
+				}
+				partRows += len(parts)
+				if len(parts) >= partLimit || len(flat)+partRows+1 > databaseLiveRows {
+					return nil, nil, "output_limit"
+				}
+			}
 			row.V2 = true
 			if row.MessageType == "user" || row.MessageType == "assistant" {
 				flat = append(flat, row.openCodeRow)
@@ -483,6 +524,8 @@ func (w *DatabaseWatch) hermesSessionRangeIndexed(ctx context.Context, query str
 	return found
 }
 
+const hermesLiveColumns = "id AS message_id,session_id AS session,role,hex(COALESCE(content,'')) AS content_hex,COALESCE(tool_call_id,'') AS tool_call_id,COALESCE(tool_calls,'') AS tool_calls,COALESCE(tool_name,'') AS tool_name,COALESCE(display_kind,'') AS display_kind,COALESCE(timestamp,0) AS timestamp,active,compacted"
+
 func (w *DatabaseWatch) hermesEntries(ctx context.Context) ([]Entry, string) {
 	if len(w.loaded) == 0 {
 		return nil, ""
@@ -503,10 +546,10 @@ func (w *DatabaseWatch) hermesEntries(ctx context.Context) ([]Entry, string) {
 		Active    int    `json:"active"`
 		Compacted int    `json:"compacted"`
 	}
-	selection := fmt.Sprintf("SELECT id AS message_id,session_id AS session,role,hex(COALESCE(content,'')) AS content_hex,COALESCE(tool_call_id,'') AS tool_call_id,COALESCE(tool_calls,'') AS tool_calls,COALESCE(tool_name,'') AS tool_name,COALESCE(display_kind,'') AS display_kind,COALESCE(timestamp,0) AS timestamp,active,compacted FROM messages WHERE session_id=%s AND rowid>=%d ORDER BY rowid LIMIT %d", databaseSQLText(w.scope.SessionID), minimum, databaseLiveRows+1)
+	selection := fmt.Sprintf("SELECT "+hermesLiveColumns+" FROM messages WHERE session_id=%s AND rowid>=%d ORDER BY rowid LIMIT %d", databaseSQLText(w.scope.SessionID), minimum, databaseLiveRows+1)
 	query := selection
 	if !w.hermesSessionRangeIndexed(ctx, selection) {
-		query = fmt.Sprintf("SELECT id AS message_id,session_id AS session,role,hex(COALESCE(content,'')) AS content_hex,COALESCE(tool_call_id,'') AS tool_call_id,COALESCE(tool_calls,'') AS tool_calls,COALESCE(tool_name,'') AS tool_name,COALESCE(display_kind,'') AS display_kind,COALESCE(timestamp,0) AS timestamp,active,compacted FROM messages NOT INDEXED WHERE rowid>=%d ORDER BY rowid LIMIT %d", minimum, databaseLiveRows+1)
+		query = fmt.Sprintf("SELECT "+hermesLiveColumns+" FROM messages NOT INDEXED WHERE rowid>=%d ORDER BY rowid LIMIT %d", minimum, databaseLiveRows+1)
 	}
 	if code := w.query(ctx, query, &rows); code != "" {
 		return nil, code
@@ -518,15 +561,12 @@ func (w *DatabaseWatch) hermesEntries(ctx context.Context) ([]Entry, string) {
 		row    hermesRow
 		active int
 	}
-	logical := make(map[[32]byte]logicalRow)
+	logical := make(map[hermesLogicalKey]logicalRow)
 	for _, row := range rows {
 		if row.Session != w.scope.SessionID || row.Active != 1 && row.Compacted != 1 || row.DisplayKind == "hidden" {
 			continue
 		}
-		keyRow := row.hermesRow
-		keyRow.MessageID, keyRow.DisplayKind = 0, ""
-		raw, _ := json.Marshal(keyRow)
-		key := sha256.Sum256(raw)
+		key := row.logicalKey()
 		prior, exists := logical[key]
 		if !exists {
 			logical[key] = logicalRow{row.hermesRow, row.Active}

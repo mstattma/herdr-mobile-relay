@@ -201,7 +201,8 @@ test('drives captured attention panes through the real relay', async ({ page }) 
   await expect(page.getByRole('button', { name: 'Continue', exact: true })).toBeDisabled();
   await page.getByRole('button', { name: 'Back' }).click();
 
-  await page.getByRole('button', { name: /Open opencode-single on Captured relay/ }).click();
+  await page.locator('.agent-card').filter({ hasText: '/tmp/opencode-single' })
+    .getByRole('button', { name: 'Open New session on Captured relay', exact: true }).click();
   await expect(page.getByRole('group', {
     name: 'What would you like to work on today?',
   })).toBeVisible();
@@ -215,7 +216,8 @@ test('drives captured attention panes through the real relay', async ({ page }) 
     .map((operation) => operation.argv?.slice(3))).toEqual([['Up'], ['Up'], ['Enter']]);
   await page.getByRole('button', { name: 'Back' }).click();
 
-  await page.getByRole('button', { name: /Open opencode-custom on Captured relay/ }).click();
+  await page.locator('.agent-card').filter({ hasText: '/tmp/opencode-custom' })
+    .getByRole('button', { name: 'Open New session on Captured relay', exact: true }).click();
   await expect(page.getByRole('group', {
     name: "What's your travel style and what are you looking for? (select all that apply)",
   })).toBeVisible();
@@ -224,7 +226,8 @@ test('drives captured attention panes through the real relay', async ({ page }) 
   await expect(page.getByRole('button', { name: 'Tab', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Back' }).click();
 
-  await page.getByRole('button', { name: /Open opencode-review on Captured relay/ }).click();
+  await page.locator('.agent-card').filter({ hasText: '/tmp/opencode-review' })
+    .getByRole('button', { name: 'Open New session on Captured relay', exact: true }).click();
   const opencodeReview = page.getByRole('group', {
     name: 'Review your answers and choose what to do',
   });
@@ -271,7 +274,7 @@ test('browses a full conversation through the real relay', async ({ page }) => {
   }, { relayURL: wsURL });
   await page.goto('/');
 
-  await page.getByRole('region', { name: 'conversation-history tab', exact: true }).getByRole('button', { name: 'Open conversation on Captured relay' }).click();
+  await page.getByRole('region', { name: 'conversation-history tab', exact: true }).getByRole('button', { name: 'Open conversation-history on Captured relay' }).click();
   await expect(page.getByRole('heading', { name: 'Conversation', exact: true })).toBeVisible();
   await expect(page.getByText('history question')).toBeVisible();
   await expect(page.getByText('history answer')).toBeVisible();

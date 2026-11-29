@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ansi256Color, ansiLineBackground, ansiLineBackgroundIndent, ansiToHtml, terminalHtmlRows, terminalResizeLayoutEngaged, terminalScreenColumns } from '$lib/terminal';
+import { ansi256Color, ansiLineBackground, ansiLineBackgroundIndent, ansiToHtml, renderTerminalContent, stripAnsi, terminalHtmlRows, terminalResizeLayoutEngaged, terminalScreenColumns } from '$lib/terminal';
 
 // Row shape measured from a real Claude pane read over the Herdr socket API:
 // 23 physical rows, widest 162 columns, and no row narrow enough to fit a
@@ -47,14 +47,35 @@ describe('sequential ANSI SGR', () => {
     const text = '  │<&>\t界  ';
     const styled = `  \x1b[1;44m\x1b[38;2;0;128;0m${text.slice(2)}`;
     expect(ansiLineBackgroundIndent(styled)).toBe(2);
-    const [plain] = terminalHtmlRows(text, false, true);
-    const [row] = terminalHtmlRows(styled, false, true);
+    const [plain] = terminalHtmlRows(text, { preserveLineEnds: true });
+    const [row] = terminalHtmlRows(styled, { preserveLineEnds: true });
     expect({ ...row, html: '' }).toEqual({ ...plain, html: '' });
     expect(row.columns).toBe(12);
     expect(row.fixedGrid).toBe(true);
     expect(row.html).toContain('&lt;&amp;&gt;');
     expect(row.html).toContain('font-weight:700');
     expect(row.html).toContain('transparent 0 2ch');
+  });
+});
+
+describe('strict terminal grid', () => {
+  it.each(['ansi', 'plain'])('keeps file links and physical geometry in %s frames', (format) => {
+    const content = format === 'ansi'
+      ? '  \x1b[44msrc/app.ts:42\x1b[0m  '
+      : '  src/app.ts:42  ';
+    const options = { strictGrid: true, maxFixedGridColumns: 4 };
+    const [unlinked] = renderTerminalContent(content, format, options).rows;
+    const [linked] = renderTerminalContent(content, format, {
+      ...options, fileLinks: { cwd: '/workspace/example' },
+    }).rows;
+    expect({ ...linked, html: '' }).toEqual({ ...unlinked, html: '' });
+    expect(linked.text).toBe(stripAnsi(content));
+    expect(linked.fixedGrid).toBe(true);
+    expect(linked.wideGrid).toBe(false);
+    expect(linked.html).toContain('data-file-path="src/app.ts"');
+    expect(linked.html).toContain('data-file-line="42"');
+    expect(linked.html).not.toContain('padding-left');
+    expect(linked.html).not.toContain('text-indent');
   });
 });
 

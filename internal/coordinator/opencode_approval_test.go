@@ -2,12 +2,11 @@ package coordinator
 
 import (
 	"context"
-	"os"
-	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/0cv/herdr-mobile-relay/internal/herdr"
+	"github.com/0cv/herdr-mobile-relay/internal/protocol"
 	"github.com/0cv/herdr-mobile-relay/internal/question"
 )
 
@@ -68,45 +67,32 @@ func commitOpenCodeDialog(t *testing.T, state *State, screen string) question.Cl
 // OpenCode asks to confirm "Allow always" in a second dialog while the pane
 // stays blocked under the same event; both answers must be dispatched.
 func TestOpenCodeFollowUpApprovalUnderSameBlockedEvent(t *testing.T) {
-	dir := t.TempDir()
-	panePath := filepath.Join(dir, "pane.ansi")
-	record := filepath.Join(dir, "invocations.log")
-	bin := writeScript(t, dir, "herdr", "#!/bin/sh\n"+
-		"printf '%s\\n' \"$*\" >> \""+record+"\"\n"+
-		"if [ \"$1 $2\" = \"pane read\" ]; then\n"+
-		"  cat \""+panePath+"\"\n"+
-		"else\n"+
-		"  printf '{\"ok\":true}\\n'\n"+
-		"fi\n")
+	client := newFakeBackend()
 	state := NewState(testLogger())
-	d := NewDispatcher(herdr.NewClient(bin, filepath.Join(dir, "sock")), state, nil, testLogger())
+	d := newTestDispatcher(t, client, state)
 
 	respond := func(requestID string, index int, total int) *CommandResult {
 		fingerprint, choice := approvalIdentity(t, d, "pane-1", index)
-		return d.Handle(context.Background(), map[string]any{
-			"action":               "respond",
-			"request_id":           requestID,
-			"pane_id":              "pane-1",
-			"event_id":             blockedEventID(t, d, "pane-1"),
-			"approval_fingerprint": fingerprint,
-			"choice":               choice,
-			"index":                float64(index),
-			"total":                float64(total),
+		return d.Handle(context.Background(), protocol.Inbound{
+			Type:                "respond",
+			RequestID:           requestID,
+			PaneID:              "pane-1",
+			EventID:             blockedEventID(t, d, "pane-1"),
+			ApprovalFingerprint: fingerprint,
+			Choice:              choice,
+			Index:               intPtr(index),
+			Total:               intPtr(total),
 		})
 	}
 
-	if err := os.WriteFile(panePath, []byte(openCodePermissionScreen()), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	client.update(func(b *fakeBackend) { b.contents["pane-1"] = openCodePermissionScreen() })
 	commitOpenCodeDialog(t, state, openCodePermissionScreen())
 	firstEvent := blockedEventID(t, d, "pane-1")
 	if result := respond("allow-always", 1, 3); !result.OK || result.Phase != "accepted" {
 		t.Fatalf("allow always result = %+v", result)
 	}
 
-	if err := os.WriteFile(panePath, []byte(openCodeAlwaysAllowScreen()), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	client.update(func(b *fakeBackend) { b.contents["pane-1"] = openCodeAlwaysAllowScreen() })
 	commitOpenCodeDialog(t, state, openCodeAlwaysAllowScreen())
 	if blockedEventID(t, d, "pane-1") != firstEvent {
 		t.Fatal("test precondition: follow-up dialog should share the blocked event")
@@ -115,44 +101,31 @@ func TestOpenCodeFollowUpApprovalUnderSameBlockedEvent(t *testing.T) {
 		t.Fatalf("confirm result = %+v", result)
 	}
 
-	data, err := os.ReadFile(record)
-	if err != nil {
-		t.Fatal(err)
+	want := []fakeCall{
+		{Method: "SendKeys", Args: []any{"pane-1", []string{"Right", "Enter"}}},
+		{Method: "SendKeys", Args: []any{"pane-1", []string{"Enter"}}},
 	}
-	log := string(data)
-	if !strings.Contains(log, "pane send-keys pane-1 Right Enter") ||
-		!strings.Contains(log, "pane send-keys pane-1 Enter") {
-		t.Fatalf("expected Right Enter then Enter, got:\n%s", log)
+	if got := client.callsTo("SendKeys"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected Right Enter then Enter, got: %+v", got)
 	}
 }
 
 // "Cancel" on the "Always allow" confirmation redraws the original permission
 // under the same blocked event; answering it again must dispatch new keys.
 func TestOpenCodeRedrawnPermissionCanBeAnsweredAgain(t *testing.T) {
-	dir := t.TempDir()
-	panePath := filepath.Join(dir, "pane.ansi")
-	record := filepath.Join(dir, "invocations.log")
-	bin := writeScript(t, dir, "herdr", "#!/bin/sh\n"+
-		"printf '%s\\n' \"$*\" >> \""+record+"\"\n"+
-		"if [ \"$1 $2\" = \"pane read\" ]; then\n"+
-		"  cat \""+panePath+"\"\n"+
-		"else\n"+
-		"  printf '{\"ok\":true}\\n'\n"+
-		"fi\n")
+	client := newFakeBackend()
 	state := NewState(testLogger())
-	d := NewDispatcher(herdr.NewClient(bin, filepath.Join(dir, "sock")), state, nil, testLogger())
+	d := newTestDispatcher(t, client, state)
 	respond := func(requestID string, index, total int) *CommandResult {
 		fingerprint, choice := approvalIdentity(t, d, "pane-1", index)
-		return d.Handle(context.Background(), map[string]any{
-			"action": "respond", "request_id": requestID, "pane_id": "pane-1",
-			"event_id": blockedEventID(t, d, "pane-1"), "approval_fingerprint": fingerprint,
-			"choice": choice, "index": float64(index), "total": float64(total),
+		return d.Handle(context.Background(), protocol.Inbound{
+			Type: "respond", RequestID: requestID, PaneID: "pane-1",
+			EventID: blockedEventID(t, d, "pane-1"), ApprovalFingerprint: fingerprint,
+			Choice: choice, Index: intPtr(index), Total: intPtr(total),
 		})
 	}
 	show := func(screen string) {
-		if err := os.WriteFile(panePath, []byte(screen), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		client.update(func(b *fakeBackend) { b.contents["pane-1"] = screen })
 		commitOpenCodeDialog(t, state, screen)
 	}
 
@@ -169,14 +142,48 @@ func TestOpenCodeRedrawnPermissionCanBeAnsweredAgain(t *testing.T) {
 		t.Fatalf("answer after redraw = %+v", result)
 	}
 
-	data, err := os.ReadFile(record)
-	if err != nil {
-		t.Fatal(err)
+	want := []fakeCall{
+		{Method: "SendKeys", Args: []any{"pane-1", []string{"Right", "Enter"}}},
+		{Method: "SendKeys", Args: []any{"pane-1", []string{"Right", "Enter"}}},
+		{Method: "SendKeys", Args: []any{"pane-1", []string{"Right", "Right", "Enter"}}},
 	}
-	if got := strings.Count(string(data), "pane send-keys"); got != 3 {
-		t.Fatalf("send-keys invocations = %d, want 3:\n%s", got, data)
+	if got := client.callsTo("SendKeys"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected three answers including reject after redraw, got: %+v", got)
 	}
-	if !strings.Contains(string(data), "pane send-keys pane-1 Right Right Enter") {
-		t.Fatalf("reject after redraw was not dispatched:\n%s", data)
+}
+
+func TestOpenCodeProbeApprovalNavigation(t *testing.T) {
+	reject := strings.Join([]string{
+		openCodeDialogRow("△ Reject permission"),
+		openCodeDialogRow("Tell the agent what to do instead"),
+		openCodeDialogRow("enter confirm  esc cancel"),
+	}, "\n")
+	for _, test := range []struct {
+		name   string
+		screen string
+		index  int
+		keys   []string
+	}{
+		{"allow always", openCodePermissionScreen(), 1, []string{"Right", "Enter"}},
+		{"cancel confirmation", openCodeAlwaysAllowScreen(), 1, []string{"Right", "Enter"}},
+		{"reject", reject, 0, []string{"Enter"}},
+		{"back", reject, 1, []string{"Escape"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			d, client, agent := newPromotedDispatcher(t, test.screen, "opencode")
+			if !agent.StrictAttention {
+				t.Fatal("approval was not promoted by the strict idle probe")
+			}
+			if result := d.Handle(t.Context(), probeResponse(agent, test.index)); !result.OK || result.Phase != "accepted" {
+				t.Fatalf("strict approval = %+v", result)
+			}
+			want := []fakeCall{{Method: "SendKeys", Args: []any{"pane", test.keys}}}
+			if got := client.callsTo("SendKeys"); !reflect.DeepEqual(got, want) {
+				t.Fatalf("approval navigation = %+v, want %+v", got, want)
+			}
+			if client.count("ReadPaneVisible") != 1 || client.count("ReadPane") != 0 {
+				t.Fatalf("strict approval did not revalidate the visible screen: %+v", client.recorded())
+			}
+		})
 	}
 }

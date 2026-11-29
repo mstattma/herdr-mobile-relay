@@ -1,6 +1,6 @@
 # Fork Builds
 
-`mst` includes upstream **v0.25.0**. Our release is **0.25.0+mst.2**.
+`mst` includes upstream **v0.27.0**. Our release is **0.27.0+mst.1**.
 Build metadata does not affect version ordering, so the Settings page still
 announces newer upstream releases. Installing one replaces our patches;
 there are no automatic installs. Builds are local for now, not GitHub releases.
@@ -12,6 +12,8 @@ The release workflow runs only in the upstream repository, not for fork tags.
 - Complete wrapped question text, question history, and empty-question controls.
 - Readable app error stacks.
 - Discovery of per-channel OpenCode databases (`opencode-<channel>.db`).
+- OpenCode 2.4 split-part history alongside existing inline messages, without
+  rewriting the database or losing message-based pagination.
 - Fork-only version metadata and a separate web asset revision range.
 - Named sessions and abbreviated paths in the overview; session details with
   copyable native IDs, OpenCode todos, and optional locally exported status.
@@ -52,7 +54,7 @@ bun install --frozen-lockfile --cwd frontend
 make frontend-check
 bun frontend/scripts/release.mjs
 HERDR_RELEASE_TARGETS=linux/amd64 \
-  sh scripts/package-release.sh 0.25.0+mst.2 "$(git rev-parse HEAD)" dist/release
+  sh scripts/package-release.sh 0.27.0+mst.1 "$(git rev-parse HEAD)" dist/release
 ```
 
 `HERDR_RELEASE_TARGETS` can select a host target for a local build; omit it to

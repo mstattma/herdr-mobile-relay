@@ -1,13 +1,15 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import PromptComposer from '$components/PromptComposer.svelte';
   import AgentInteraction from '$components/AgentInteraction.svelte';
-  import { terminalInputDelivery } from '$lib/terminal-input-delivery.svelte';
-  import { piPromptDelivery } from '$lib/pi-prompt.svelte';
+  import { terminalDraftState } from '$lib/terminal-draft-state.svelte';
+  import { terminalInputGate } from '$lib/terminal-input-gate.svelte';
+  import { paneActive, pollPane } from '$lib/pane-activity.svelte';
   import { promptDispatchRestriction } from '$lib/terminal-input';
   import { targetRefForAgent, targetRefMatchesAgent } from '$lib/resource-id';
   import { isSessionlessOpenCode } from '$lib/agent-view';
   import ConversationMessage from '$components/ConversationMessage.svelte';
+  import ConversationMessageActions from '$components/ConversationMessageActions.svelte';
   import OmoPlan from '$components/OmoPlan.svelte';
   import Button from '$components/ui/Button.svelte';
   import KeyboardIcon from '$components/ui/KeyboardIcon.svelte';
@@ -24,22 +26,11 @@
     getConversationPreview,
     putConversationPreview,
   } from '$lib/conversation-cache';
-  import {
-    armSpeechKeepalive,
-    releaseSpeechKeepalive,
-    speakViaRelay,
-    speechEnabled,
-    speechLanguage,
-    speechLanguageLabel,
-    speechState,
-    stopSpeech,
-  } from '$lib/speech';
-  import { fencedCodeText } from '$lib/markdown';
   import { ConversationLiveReader, LIVE_MAX_BYTES, type LiveReaderState } from '$lib/conversation-live';
   import { ConversationMessageStateStore } from '$lib/conversation-message-state';
-  import { securityState } from '$lib/security';
-  import { terminalDraftState } from '$lib/terminal-draft-state.svelte';
-  import { CommandError, relayStore } from '$lib/store';
+  import { CommandError } from '$lib/command-error';
+  import { fileLinkContext } from '$lib/file-links';
+  import { relayStore } from '$lib/store';
   import { stripAnsi } from '$lib/terminal';
   import { terminalTextInputMode } from '$lib/terminal-menu';
   import type { Agent, ConversationCapabilities, ConversationEntry, ConversationPage, TerminalFrame } from '$lib/types';
@@ -55,20 +46,16 @@
 
   const connections = relayStore.connections;
   const sessionless = $derived(isSessionlessOpenCode(agent));
-  let paneVisible = $state(true);
   const draftState = terminalDraftState(() => agent, () => frame);
+  const fileLinks = $derived(fileLinkContext(agent, $connections.get(agent.relay_id)));
   const paneConnectionStatus = $derived($connections.get(agent.relay_id)?.status);
   const paneStateIdentity = $derived(JSON.stringify(targetRefForAgent(agent)));
   $effect(() => {
     const identity = paneStateIdentity;
     const status = paneConnectionStatus;
-    const target = untrack(() => ({ ...agent }));
-    if (!controllerReady || !paneVisible || $securityState.locked || status !== 'connected') return;
+    if (!controllerReady || !paneActive.current || status !== 'connected') return;
     void identity;
-    const refreshState = () => relayStore.readPane(target, false, 30);
-    relayStore.readPane(target, true, 30);
-    const refresh = setInterval(refreshState, 2_000);
-    return () => clearInterval(refresh);
+    return untrack(() => pollPane(agent, { lines: 30, forceRepeats: false }));
   });
 
   const messageStates = new ConversationMessageStateStore();
@@ -95,8 +82,8 @@
   const requestPhase = $derived(sessionless ? 'idle' : historyState?.requestPhase ?? 'initial');
   const preparationPolls = $derived(historyState?.preparationPolls ?? 0);
   const error = $derived(historyState?.error?.message || '');
-  const errorCode = $derived(historyState?.errorCode ?? '');
-  const errorRetryable = $derived(historyState?.errorRetryable ?? false);
+  const errorCode = $derived(historyState?.error?.code ?? '');
+  const errorRetryable = $derived(historyState?.error?.retryable ?? false);
   const loadingOlder = $derived(requestPhase === 'older');
   const loading = $derived(!entries.length && !previewVisible && requestPhase === 'initial');
   let liveEntries = $state<ConversationEntry[]>([]);
@@ -109,6 +96,7 @@
   let sourceChangedNotice = $state('');
   let query = $state('');
   let mode = $state<'conversation' | 'activity'>('conversation');
+  const showDiffs = $derived(mode === 'activity' && $connections.get(agent.relay_id)?.capabilities.includes('conversation_edit_diffs') === true);
   let listElement = $state<HTMLElement>(null!);
   let streamElement = $state<HTMLElement>(null!);
   /**
@@ -146,22 +134,13 @@
   });
   const waitingQuestionEntryId = $derived(agentNeedsResponse(agent) && attentionKind(agent) === 'question' ? pendingQuestionEntryId(mode === 'activity' ? [...modeEntries, ...liveEntries] : modeEntries) : null);
   const questionFormShown = $derived(!readOnly && Boolean(questionInteraction(agent)));
-  const draftPersistenceAllowed = $derived(draftState.allowed);
   const screenPickerActive = $derived(frame?.paneId === agent.pane_id && terminalTextInputMode(stripAnsi(frame.content)) === 'filter');
-  const delivery = $derived(terminalInputDelivery(agent));
-  const piDelivery = $derived(piPromptDelivery(agent));
-  const inputBlocked = $derived(delivery.pending || delivery.uncertain || piDelivery.pending || piDelivery.uncertain);
-  $effect.pre(() => {
-    const state = delivery;
-    const piState = piDelivery;
-    state.retain();
-    piState.retain();
-    return () => { state.release(); piState.release(); };
-  });
+  const inputGate = terminalInputGate(() => agent);
+  const delivery = $derived(inputGate.delivery);
+  const inputBlocked = $derived(inputGate.blocked);
   const dispatchBlocked = $derived(sessionless && (!draftState.ready || frame?.noEcho !== false
     || !frame.target || !targetRefMatchesAgent(frame.target, agent))
     ? 'Waiting for fresh terminal input state.' : promptDispatchRestriction(agent, screenPickerActive));
-  const noEchoActive = $derived(Boolean(frame?.paneId === agent.pane_id && frame?.noEcho));
   const inputPlaceholder = $derived(readOnly ? 'Reader access is read only' : sessionless ? 'Type your first prompt…' : 'Type a reply…');
   function matchesSearch(entry: ConversationEntry, needle: string): boolean {
     return `${entry.text} ${(entry.tools || []).map(tool => `${tool.name} ${tool.input || ''} ${tool.output || ''}`).join(' ')}`.toLocaleLowerCase().includes(needle);
@@ -191,6 +170,7 @@
     : liveState === 'unavailable' ? 'Live events unavailable — recorded history only.'
     : '');
   const historyBusy = $derived(requestPhase !== 'idle');
+  const historyDamaged = $derived(Boolean(diagnostics?.source_truncated || diagnostics?.oversized_records || diagnostics?.corrupt_records));
   const historyStatusText = $derived.by(() => {
     if (pausedReason) return pausedReason;
     if (latestGapOutstanding) return 'Checking for new messages…';
@@ -200,16 +180,9 @@
     if (requestPhase === 'older') return 'Loading earlier messages…';
     if (requestPhase === 'initial' && !entries.length) return 'Loading conversation…';
     if (beginningReached && entries.length) {
-      return diagnostics?.source_truncated || diagnostics?.oversized_records || diagnostics?.corrupt_records
+      return historyDamaged
         ? 'Beginning of available history reached.'
         : 'Beginning of conversation reached.';
-    }
-    if (authoritative && !entries.length
-      && (diagnostics?.source_truncated || diagnostics?.oversized_records || diagnostics?.corrupt_records || diagnostics?.continuation_incomplete)) {
-      return 'No readable conversation messages are available in the loaded history.';
-    }
-    if (authoritative && entries.length && !modeEntries.length && mode === 'conversation') {
-      return 'No user prompts or agent answers are recorded in the available history.';
     }
     return '';
   });
@@ -220,7 +193,7 @@
       return 'No user prompts or agent answers are recorded in the available history.';
     }
     if (!entries.length) {
-      return diagnostics?.source_truncated || diagnostics?.oversized_records || diagnostics?.corrupt_records || diagnostics?.continuation_incomplete
+      return historyDamaged || diagnostics?.continuation_incomplete
         ? 'No readable conversation messages are available in the loaded history.'
         : 'No conversation messages have been recorded yet.';
     }
@@ -246,11 +219,9 @@
       maxContentBytes: HISTORY_MAX_CONTENT_BYTES - LIVE_MAX_BYTES,
       onState: applyHistoryState,
       onInitialPage: (page) => onInitialPage?.(page),
-      getPreview: (identity) => getConversationPreview(identity, Date.now(), HISTORY_WIRE_PAGE_SIZE),
+      getPreview: (identity) => getConversationPreview(identity),
       putPreview: (preview) => putConversationPreview(preview),
-      isActive: () => mounted
-        && document.visibilityState !== 'hidden'
-        && !$securityState.locked,
+      isActive: () => mounted && paneActive.current,
     });
     historyController.start();
   }
@@ -270,20 +241,15 @@
     refreshTimer = setInterval(() => {
       if (!liveReader?.observing) historyController?.refresh();
     }, refreshIntervalMs);
-    const syncHistoryVisibility = () => {
-      paneVisible = document.visibilityState !== 'hidden';
-      if (document.visibilityState === 'hidden' || $securityState.locked) { liveReader?.pause(); historyController?.pause(); }
-      else { liveReader?.resume(); historyController?.resume(); }
-    };
     const selectionChanged = () => { if (selectionInHistory()) suspendFollowing(); };
-    document.addEventListener('visibilitychange', syncHistoryVisibility);
     document.addEventListener('selectionchange', selectionChanged);
     return () => {
       mounted = false;
       controllerReady = false;
+      messageStates.clear();
+      if (pinPendingTimer) clearTimeout(pinPendingTimer);
       if (refreshTimer) clearInterval(refreshTimer);
       refreshTimer = undefined;
-      document.removeEventListener('visibilitychange', syncHistoryVisibility);
       document.removeEventListener('selectionchange', selectionChanged);
       liveReader?.stop();
       liveReader = null;
@@ -349,7 +315,7 @@
     if (!list || !sentinel || typeof IntersectionObserver === 'undefined') return;
     const observer = new IntersectionObserver((observations) => {
       if (!observations.some((observation) => observation.isIntersecting)) return;
-      if (searching || !historyController || document.visibilityState === 'hidden' || $securityState.locked) return;
+      if (searching || !historyController || !paneActive.current) return;
       if (pinnedToBottom || !upwardDemand) return;
       demandOlder();
     }, { root: list, rootMargin: '300px 0px 0px 0px', threshold: 0 });
@@ -392,17 +358,22 @@
   });
 
   $effect(() => {
-    const locked = $securityState.locked;
+    const active = paneActive.current;
     if (!controllerReady || !historyController) return;
-    if (locked || document.visibilityState === 'hidden') { liveReader?.pause(); historyController.pause(); }
-    else { liveReader?.resume(); historyController.resume(); }
+    if (!active) {
+      liveReader?.pause();
+      historyController?.pause();
+    } else {
+      liveReader?.resume();
+      historyController?.resume();
+    }
   });
 
   $effect(() => {
     const status = paneConnectionStatus;
     const identity = `${paneStateIdentity}:${historyState?.epoch}`;
     const failure = historyState?.error?.code;
-    const visible = paneVisible && !$securityState.locked;
+    const visible = paneActive.current;
     if (status !== 'connected') { recoveryAttemptedFor = ''; return; }
     if (!visible || failure !== 'transport_disconnected' || recoveryAttemptedFor === identity) return;
     if (historyController?.recoverAfterReconnect(agent)) recoveryAttemptedFor = identity;
@@ -499,7 +470,7 @@
     pinPendingUntil = 0;
     pinnedToBottom = false;
     renderAnchor ||= visibleEntries[0]?.id || null;
-    if (document.visibilityState === 'hidden' || $securityState.locked) return;
+    if (!paneActive.current) return;
     if (bottomGap < bottomThreshold) {
       if (renderStart + mountedEntryLimit < filteredEntries.length) {
         if (movedTowardTail) demandNewer();
@@ -539,17 +510,9 @@
     if (next.requestPhase === 'idle' && wasLoadingOlder) pendingAnchor = null;
   }
 
-  function cancelHistoryRequests() {
-    historyController?.cancel();
-  }
-
   function requestLatest() {
     sourceChangedNotice = '';
     historyController?.returnToLatest();
-  }
-
-  function reloadHistory() {
-    requestLatest();
   }
 
   function continuePreparation() {
@@ -597,33 +560,6 @@
     };
     pinnedToBottom = false;
     historyController.demandOlder();
-  }
-
-  function loadOlder() {
-    demandOlder();
-  }
-  function toggleSpeech(text: string): void {
-    if ($speechState === 'speaking') {
-      stopSpeech();
-      return;
-    }
-    const toast = (message: string) => relayStore.showToast(message, true);
-    // Checked before anything plays: unlocking audio for a language the relay
-    // cannot speak leaves the phone with a silent stream and no explanation.
-    const languages = $connections.get(agent.relay_id)?.speechLanguages ?? [];
-    if (!languages.includes($speechLanguage)) {
-      toast(`This relay has no ${speechLanguageLabel($speechLanguage)} voice; install a Piper voice for it on that computer.`);
-      return;
-    }
-    // Armed inside the tap: the relay fetches audio before playing, and a
-    // play() after that round trip is autoplay-blocked.
-    armSpeechKeepalive(toast);
-    const spoke = speakViaRelay(
-      text,
-      (chunk, language) => relayStore.speakToAgent(agent, chunk, language),
-      toast,
-    );
-    if (!spoke) releaseSpeechKeepalive();
   }
 
 
@@ -688,39 +624,6 @@
     return timestamp.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
   }
 
-  async function copyMarkdown(entry: ConversationEntry) {
-    if (!entry.text || !navigator.clipboard?.writeText) {
-      relayStore.showToast('Clipboard access is unavailable. Select the text manually.', true);
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(entry.text);
-      relayStore.showToast('Markdown copied.');
-    } catch {
-      relayStore.showToast('Could not copy. Select it manually.', true);
-    }
-  }
-  async function copyCode(code: string) {
-    if ($securityState.locked || !navigator.clipboard?.writeText) {
-      relayStore.showToast('Clipboard access is unavailable while the app is locked.', true);
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(code);
-      relayStore.showToast('Code copied.');
-    } catch {
-      relayStore.showToast('Could not copy. Select it manually.', true);
-    }
-  }
-
-
-  onDestroy(() => {
-    messageStates.clear();
-    liveReader?.stop();
-    if (pinPendingTimer) clearTimeout(pinPendingTimer);
-    cancelHistoryRequests();
-  });
-
 </script>
 
 <main class="conversation-page" aria-labelledby="conversation-title">
@@ -764,12 +667,12 @@
     {#if sourceChangedNotice}
       <p class="conversation-warning error" role="alert">
         {sourceChangedNotice}
-        <Button variant="secondary" size="sm" onclick={reloadHistory}>Reload history</Button>
+        <Button variant="secondary" size="sm" onclick={requestLatest}>Reload history</Button>
       </p>
     {/if}
     {#if hasMore && !sourceChangedNotice && preparationPolls < maxPreparationPolls && browseState !== 'preparing'}
       <div class="conversation-older">
-        <Button variant="secondary" size="sm" disabled={loadingOlder || preparationPolls >= maxPreparationPolls} onclick={loadOlder}>
+        <Button variant="secondary" size="sm" disabled={loadingOlder || preparationPolls >= maxPreparationPolls} onclick={demandOlder}>
           {loadingOlder ? 'Loading…' : browseState === 'failed' ? 'Retry loading' : 'Load older turns'}
         </Button>
       </div>
@@ -787,7 +690,7 @@
     {#if diagnostics?.continuation_incomplete}
       <p class="conversation-warning error" role="status">
         {continuationMessage()}
-        <Button variant="secondary" size="sm" onclick={reloadHistory}>Reload history</Button>
+        <Button variant="secondary" size="sm" onclick={requestLatest}>Reload history</Button>
       </p>
     {/if}
     {#if diagnostics?.oversized_records}
@@ -833,7 +736,6 @@
       {/if}
       <div class="conversation-stream" bind:this={streamElement}>
         {#each visibleEntries as entry (entry.id)}
-          {@const code = fencedCodeText(entry.text)}
           {@const timestamp = formatTimestamp(entry.timestamp)}
           <article
             class:conversation-user={entry.role === 'user'}
@@ -845,44 +747,10 @@
               <strong>{entry.kind === 'notice' ? 'Extension notice' : entry.role === 'user' ? 'You' : agentName}</strong>
               <span class="conversation-entry-actions">
                 {#if timestamp}<time datetime={entry.timestamp}>{timestamp}</time>{/if}
-                {#if entry.role === 'assistant' && entry.text && $speechEnabled}
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    aria-label={$speechState === 'speaking' ? 'Stop reading response' : 'Read response aloud'}
-                    title={$speechState === 'speaking' ? 'Stop reading' : `Read aloud in ${speechLanguageLabel($speechLanguage)}`}
-                    onclick={() => toggleSpeech(entry.text)}
-                  >{$speechState === 'speaking' ? 'Stop' : 'Speak'}</Button>
-                {/if}
-                {#if entry.text}
-                  <Button
-                    class="copy-conversation-markdown"
-                    variant="ghost"
-                    size="icon"
-                    aria-label={`Copy ${entry.role === 'user' ? 'your' : agentName} message as Markdown`}
-                    title="Copy Markdown"
-                    onclick={() => copyMarkdown(entry)}
-                  >
-                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <rect x="9" y="9" width="13" height="13" rx="2"></rect>
-                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                    </svg>
-                  </Button>
-                {/if}
-                {#if code}
-                  <Button
-                    class="copy-conversation-code"
-                    variant="ghost"
-                    size="icon"
-                    disabled={$securityState.locked}
-                    aria-label={`Copy code from ${entry.role === 'user' ? 'your' : agentName} message`}
-                    title="Copy code"
-                    onclick={() => copyCode(code)}
-                  >&lt;/&gt;</Button>
-                {/if}
+                <ConversationMessageActions {entry} {agent} {agentName} />
               </span>
             </header>
-            <ConversationMessage viewState={messageStates.get(entry.id)} text={entry.text} tools={entry.tools} highlight={query.trim()} awaiting={entry.id === waitingQuestionEntryId ? (questionFormShown ? 'below' : 'elsewhere') : null} />
+            <ConversationMessage role={entry.role} viewState={messageStates.get(entry.id)} text={entry.text} tools={entry.tools} {showDiffs} highlight={query.trim()} {fileLinks} awaiting={entry.id === waitingQuestionEntryId ? (questionFormShown ? 'below' : 'elsewhere') : null} />
             {#if entry.id.startsWith('live:')}<small>Live · not saved yet</small>{/if}
             {#if entry.truncated}<small>Long turn truncated by the relay.</small>{/if}
           </article>
@@ -899,8 +767,7 @@
     <AgentInteraction {agent} {readOnly} responding={responding.has(agent.pane_id)} blocked={inputBlocked} showRequest />
     {#key JSON.stringify(targetRefForAgent(agent))}
       <PromptComposer {agent} {frame} {readOnly}
-        dispatchBlocked={inputBlocked ? 'Check terminal input delivery in Terminal before sending.' : draftState.secretReady ? '' : dispatchBlocked}
-        {noEchoActive} {draftPersistenceAllowed} noEchoPrompt={frame?.noEchoPrompt || 'Password:'}
+        {dispatchBlocked}
         placeholder={inputPlaceholder} onsubmitted={() => { historyController?.refresh(); }} />
     {/key}
     {#if readOnly}

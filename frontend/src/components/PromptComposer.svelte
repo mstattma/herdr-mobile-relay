@@ -2,6 +2,7 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import AttachmentProgress from '$components/AttachmentProgress.svelte';
   import Button from '$components/ui/Button.svelte';
+  import { attachmentsAvailable, slashCommandsAvailable, promptAutocorrect, promptSpellcheck } from '$lib/composer-policy';
   import { clearPromptDraft, loadPromptDraft, promptComposerScope, savePromptDraft } from '$lib/prompt-drafts';
   import { interfaceSize, promptMaxLines } from '$lib/preferences';
   import { resizePromptComposer } from '$lib/composer-sizing';
@@ -10,19 +11,20 @@
   import { relayStore } from '$lib/store';
   import { securityState } from '$lib/security';
   import { terminalDraftState } from '$lib/terminal-draft-state.svelte';
-  import { terminalInputDelivery } from '$lib/terminal-input-delivery.svelte';
-  import { piPromptDelivery, piPromptTarget, validPiPromptText, type PiPromptCapability } from '$lib/pi-prompt.svelte';
+  import { terminalInputGate } from '$lib/terminal-input-gate.svelte';
+  import { paneActive, pollPane } from '$lib/pane-activity.svelte';
+  import { piPromptTarget, validPiPromptText, type PiPromptCapability } from '$lib/pi-prompt.svelte';
   import { promptDispatchRestriction } from '$lib/terminal-input';
   import { freshAgentStatus, inputContextIdentity } from '$lib/input-target-state';
   import { guardReload, holdReloadsWhileSending } from '$lib/reload-guard';
   import { dispatchFlag, type ComposerSubmitAdapter } from '$lib/composer';
   import type { AttachmentBatchController, AttachmentBatchSnapshot, AttachmentRef } from '$lib/attachments';
-  import type { Agent, SlashCommand, SlashCommandCatalog, TerminalFrame } from '$lib/types';
+  import type { Agent, FrontendTargetRef, SlashCommand, SlashCommandCatalog, TerminalFrame } from '$lib/types';
 
   // blockExplained: the parent already shows why sending is blocked, so the composer does not repeat dispatchBlocked.
-  let { agent, frame, readOnly = false, locked = false, dispatchBlocked = '', blockExplained = false, attachmentsBlocked = false, draftPersistenceAllowed = false, noEchoActive = false, noEchoPrompt = 'Password:',
+  let { agent, frame, readOnly = false, dispatchBlocked: restriction = '', blockExplained = false, attachmentsBlocked = false,
     placeholder = 'Type a reply…', submitLabel = 'Send prompt', submitAdapter, sending = $bindable(false), onsubmitted }:
-    { agent: Agent; frame?: TerminalFrame; readOnly?: boolean; locked?: boolean; dispatchBlocked?: string; blockExplained?: boolean; attachmentsBlocked?: boolean; draftPersistenceAllowed?: boolean; noEchoActive?: boolean; noEchoPrompt?: string;
+    { agent: Agent; frame?: TerminalFrame; readOnly?: boolean; dispatchBlocked?: string; blockExplained?: boolean; attachmentsBlocked?: boolean;
       placeholder?: string; submitLabel?: string; submitAdapter?: ComposerSubmitAdapter; sending?: boolean; onsubmitted?: () => void } = $props();
   const connections = relayStore.connections;
   const connection = $derived($connections.get(agent.relay_id));
@@ -41,7 +43,7 @@
   const cycleReady = $derived(canCycleAgent());
   function canCycleAgent() {
     return openCode && !inputLocked && !sending && !sendingSecret && !uploadingAttachment
-    && !cyclingAgent && !submitAdapter && visible && !$securityState.locked
+    && !cyclingAgent && !submitAdapter && paneActive.current
     && freshAgentStatus(connection) && connection?.capabilities.includes('agent_cycle')
     && relayStore.deviceCredential(agent.relay_id)?.role === 'controller'
     && secretState.ready && frame?.noEcho === false && !frame.resizeSettling && frame !== cycledFrame
@@ -51,35 +53,32 @@
     && !agent.interaction && !agent.question_layout && !agent.options?.length
     && !['approval', 'question', 'unknown'].includes(agent.attention_kind || '');
   }
-  const delivery = $derived(terminalInputDelivery(agent));
-  const piDelivery = $derived(piPromptDelivery(agent));
-  const deliveryBlocked = $derived(delivery.pending || delivery.uncertain || piDelivery.pending || piDelivery.uncertain);
+  const noEchoActive = $derived(Boolean(frame?.paneId === agent.pane_id && frame?.noEcho));
+  const noEchoPrompt = $derived(frame?.noEchoPrompt || 'Password:');
+  const draftPersistenceAllowed = $derived(secretState.allowed);
+  const dispatchBlocked = $derived(secretState.secretReady ? '' : restriction);
+  const inputGate = terminalInputGate(() => agent);
+  const delivery = $derived(inputGate.delivery);
+  const piDelivery = $derived(inputGate.piDelivery);
+  const deliveryBlocked = $derived(inputGate.blocked);
   let piCapability = $state.raw<PiPromptCapability | null>(null);
   let piCapabilityTick = $state(0);
   const bridgeReady = $derived.by(() => {
     void piCapabilityTick;
     void connection;
-    return !readOnly && !locked && !$securityState.locked && visible && !submitAdapter && !noEchoActive
+    return !readOnly && paneActive.current && !deliveryBlocked && !submitAdapter && !noEchoActive
       && !noEchoDraftTainted && draftPersistenceAllowed && dispatchBlocked === promptDispatchRestriction(agent)
       && relayStore.piPromptReady(agent, piCapability, frame);
   });
   const promptBlocked = $derived(Boolean(dispatchBlocked) && !bridgeReady);
-  $effect.pre(() => {
-    const state = delivery;
-    const piState = piDelivery;
-    state.retain();
-    piState.retain();
-    return () => { state.release(); piState.release(); };
-  });
   let sendingSecret = $state(false);
   onMount(() => guardReload(() => (secretValue || composer && noEchoDraftTainted ? 'draft' : null)));
   let noEchoDraftBaseline: string | null = null;
   let noEchoDraftTainted = $state(false);
   let draftPersistenceWarning = $state('');
   let draftPersistenceError = $state(false);
-  let visible = $state(document.visibilityState !== 'hidden');
   const slashCatalogIdentity = $derived(inputContextIdentity(agent));
-  const piProbeKey = $derived(visible && !$securityState.locked && !readOnly && !locked && piPromptTarget(agent)
+  const piProbeKey = $derived(paneActive.current && !readOnly && piPromptTarget(agent)
     && connection?.status === 'connected' && connection.capabilities.includes('pi_prompt_unconfirmed')
     ? slashCatalogIdentity : '');
   $effect(() => {
@@ -97,14 +96,6 @@
     void untrack(refresh);
     const timer = setInterval(() => { piCapabilityTick += 1; void refresh(); }, 5_000);
     return () => { cancelled = true; clearInterval(timer); };
-  });
-
-  onMount(() => {
-    const visibilityChanged = () => {
-      visible = document.visibilityState !== 'hidden';
-    };
-    document.addEventListener('visibilitychange', visibilityChanged);
-    return () => document.removeEventListener('visibilitychange', visibilityChanged);
   });
 
   let uploadStatus = $state('');
@@ -137,19 +128,15 @@
     ? Math.min(activeSlashIndex, filteredSlashCommands.length - 1)
     : -1);
 
-  const composerLocked = $derived(readOnly || locked);
-  const inputLocked = $derived(composerLocked || promptBlocked || attachmentsBlocked || noEchoActive || deliveryBlocked);
-  const attachmentsLocked = $derived(inputLocked || piPromptTarget(agent) || sendingSecret || !targetRefForAgent(agent));
-  const slashMenuOpen = $derived(!inputLocked && slashQuery !== null && dismissedSlashQuery !== composer);
+  const inputLocked = $derived(readOnly || promptBlocked || attachmentsBlocked || noEchoActive || deliveryBlocked);
+  const attachmentsLocked = $derived(!attachmentsAvailable || inputLocked || piPromptTarget(agent) || sendingSecret || !targetRefForAgent(agent));
+  const pickerDisabled = $derived(attachmentsLocked || uploadingAttachment || sending);
+  const slashMenuOpen = $derived(slashCommandsAvailable && !inputLocked && slashQuery !== null && dismissedSlashQuery !== composer);
   const secretMode = $derived(!readOnly && noEchoActive && Boolean(connection?.capabilities.includes('secret_input')));
   const secretReady = $derived(!deliveryBlocked && secretMode && secretState.secretReady);
   $effect(() => {
-    if (!secretMode || !visible || $securityState.locked || deliveryBlocked || connection?.status !== 'connected') return;
-    const target = untrack(() => ({ ...agent }));
-    const refresh = () => relayStore.readPane(target, true, 30);
-    refresh();
-    const timer = setInterval(refresh, 2_000);
-    return () => clearInterval(timer);
+    if (!secretMode || !paneActive.current || deliveryBlocked || connection?.status !== 'connected') return;
+    return untrack(() => pollPane(agent, { lines: 30 }));
   });
   const NOT_PERSISTED_AT_HIDDEN_PROMPT =
     'Not saved on this phone: terminal input was hidden or could not be checked when this text was typed.';
@@ -287,7 +274,7 @@
     const submittedDraft = composer;
     const adapter = submitAdapter;
     const text = adapter?.filter ? submittedDraft : submittedDraft.replace(/[\r\n]+$/g, '');
-    if (!text || composerLocked || promptBlocked || deliveryBlocked || sending || uploadingAttachment || sendingSecret || noEchoActive) return;
+    if (!text || readOnly || promptBlocked || deliveryBlocked || sending || uploadingAttachment || sendingSecret || noEchoActive) return;
     const bridge = Boolean(dispatchBlocked && bridgeReady);
     if (bridge && (!validPiPromptText(text) || !piCapability || !frame)) {
       relayStore.showToast('Pi prompts must be text only and at most 100,000 bytes.', true);
@@ -475,16 +462,29 @@
     attachmentController = null;
   }
 
-  async function filesSelected(files: FileList | File[]) {
-    const selected = [...files];
-    if (attachmentsLocked || !selected.length || uploadingAttachment || sending) return;
+  function beginUpload(status: string) {
     attachmentGeneration += 1;
-    const target = { ...agent };
-    const identity = targetRefForAgent(target)!;
     uploadingAttachment = true;
-    uploadStatus = `Uploading ${selected.length} attachment${selected.length === 1 ? '' : 's'}…`;
+    uploadStatus = status;
     uploadError = false;
     attachmentCancelRequested = false;
+  }
+
+  function acceptUpload(identity: FrontendTargetRef, attachments: AttachmentRef[]) {
+    if (mounted && !readOnly && targetRefMatchesAgent(identity, agent)) appendUploadedAttachments(attachments);
+  }
+
+  function finishUpload(controller: AttachmentBatchController | null) {
+    uploadingAttachment = false;
+    if (controller) releaseAttachmentController(controller);
+  }
+
+  async function filesSelected(files: FileList | File[]) {
+    if (pickerDisabled || !files.length) return;
+    const selected = [...files];
+    const target = { ...agent };
+    const identity = targetRefForAgent(target)!;
+    beginUpload(`Uploading ${selected.length} attachment${selected.length === 1 ? '' : 's'}…`);
     let controller: AttachmentBatchController | null = null;
     try {
       const previous = attachmentController;
@@ -503,8 +503,7 @@
         attachmentSnapshot = snapshot;
       });
       controller.select(selected);
-      const attachments = await controller.upload();
-      if (mounted && targetRefMatchesAgent(identity, agent) && !readOnly) appendUploadedAttachments(attachments);
+      acceptUpload(identity, await controller.upload());
     } catch (error) {
       uploadStatus = attachmentCancelRequested
         ? 'Attachment upload canceled.'
@@ -513,30 +512,23 @@
           : 'Attachments could not be uploaded.';
       uploadError = !attachmentCancelRequested;
     } finally {
-      uploadingAttachment = false;
-      if (controller) releaseAttachmentController(controller);
+      finishUpload(controller);
     }
   }
   async function restartAttachmentUpload(): Promise<void> {
     const controller = attachmentController;
     const identity = attachmentTarget && targetRefForAgent(attachmentTarget);
-    if (attachmentsLocked || !controller || uploadingAttachment || sending || !identity || !targetRefMatchesAgent(identity, agent)) return;
-    attachmentGeneration += 1;
-    uploadingAttachment = true;
-    uploadStatus = 'Restarting interrupted files from the beginning…';
-    uploadError = false;
-    attachmentCancelRequested = false;
+    if (pickerDisabled || !controller || !identity || !targetRefMatchesAgent(identity, agent)) return;
+    beginUpload('Restarting interrupted files from the beginning…');
     try {
-      const attachments = await controller.restart();
-      if (mounted && targetRefMatchesAgent(identity, agent) && !readOnly) appendUploadedAttachments(attachments);
+      acceptUpload(identity, await controller.restart());
     } catch (error) {
       uploadStatus = error instanceof Error && error.message
         ? error.message
         : 'Attachments could not be restarted.';
       uploadError = true;
     } finally {
-      uploadingAttachment = false;
-      releaseAttachmentController(controller);
+      finishUpload(controller);
     }
   }
 
@@ -564,7 +556,17 @@
     void attachmentController?.cancel().catch(() => relayStore.showToast('The relay could not confirm attachment cancellation.', true));
   });
 
+  function selectFiles(event: Event & { currentTarget: HTMLInputElement }) {
+    const input = event.currentTarget;
+    void filesSelected(input.files || []);
+    input.value = '';
+  }
+
   function paste(event: ClipboardEvent) {
+    if (!attachmentsAvailable) {
+      if (event.clipboardData?.types.includes('Files')) event.preventDefault();
+      return;
+    }
     const files = [...(event.clipboardData?.items || [])]
       .filter((item) => item.kind === 'file')
       .map((item) => item.getAsFile())
@@ -673,26 +675,30 @@
       </section>
     {/if}
     <form class="term-input" aria-label="Send a prompt" aria-busy={sending || uploadingAttachment} onsubmit={(event) => { event.preventDefault(); void sendPrompt(); }}>
-      <div class="attach-stack">
-      <Button variant="ghost" size="icon" disabled={attachmentsLocked || uploadingAttachment || sending} aria-label="Attach photos" onclick={() => imageInput.click()}>
-        <svg class="button-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-          <rect x="3" y="4" width="18" height="16" rx="2"></rect>
-          <circle cx="8.5" cy="9" r="1.5"></circle>
-          <path d="m4 17 4.5-4.5 3.5 3.5 2.5-2.5L20 19"></path>
-        </svg>
-      </Button>
-      <Button variant="ghost" size="icon" disabled={attachmentsLocked || uploadingAttachment || sending} aria-label="Attach files" onclick={() => fileInput.click()}>
-        <svg class="button-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-          <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
-        </svg>
-      </Button>
-      </div>
-      <div class:has-text={Boolean(composer)} class="composer-field">
+      {#if attachmentsAvailable}
+        <div class="attach-stack">
+          <Button variant="ghost" size="icon" disabled={pickerDisabled} aria-label="Attach photos" onclick={() => imageInput.click()}>
+            <svg class="button-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+              <circle cx="8.5" cy="9" r="1.5"></circle>
+              <path d="m4 17 4.5-4.5 3.5 3.5 2.5-2.5L20 19"></path>
+            </svg>
+          </Button>
+          <Button variant="ghost" size="icon" disabled={pickerDisabled} aria-label="Attach files" onclick={() => fileInput.click()}>
+            <svg class="button-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+            </svg>
+          </Button>
+          <input bind:this={imageInput} type="file" accept="image/*" multiple hidden onchange={selectFiles} />
+          <input bind:this={fileInput} type="file" accept="image/png,image/jpeg,image/gif,image/webp,text/plain,text/markdown,text/csv,application/json,application/pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp" multiple hidden onchange={selectFiles} />
+        </div>
+      {/if}
+      <div class="composer-field">
         <textarea
           bind:this={composerElement}
           bind:value={composer}
           rows="1"
-          disabled={composerLocked}
+          disabled={readOnly}
           placeholder={placeholder}
           role="combobox"
           aria-label="Prompt"
@@ -702,9 +708,9 @@
           aria-controls={slashMenuOpen ? 'slash-command-options' : undefined}
           aria-activedescendant={slashMenuOpen && effectiveSlashIndex >= 0 ? `slash-command-option-${effectiveSlashIndex}` : undefined}
           autocomplete="off"
-          autocorrect="on"
+          autocorrect={promptAutocorrect}
           autocapitalize="sentences"
-          spellcheck="true"
+          spellcheck={promptSpellcheck}
           enterkeyhint="enter"
           oninput={composerInput}
           onkeydown={keydown}
@@ -718,10 +724,8 @@
             title="Sends the default Tab shortcut to cycle OpenCode primary agents (Build, Plan, or others). Custom keybindings are not supported; this does not select or confirm a mode."
             onclick={cycleAgent}>Switch<br />agent</Button>
         {/if}
-        <Button type="submit" size="icon" disabled={!composer.replace(/[\r\n]+$/g, '') || composerLocked || promptBlocked || deliveryBlocked || noEchoActive || sending || uploadingAttachment || !targetRefForAgent(agent)} aria-label={sending ? 'Submitting input' : submitLabel} >{sending ? '…' : '➤'}</Button>
+        <Button type="submit" size="icon" disabled={!composer.replace(/[\r\n]+$/g, '') || readOnly || promptBlocked || deliveryBlocked || noEchoActive || sending || uploadingAttachment || !targetRefForAgent(agent)} aria-label={sending ? 'Submitting input' : submitLabel} >{sending ? '…' : '➤'}</Button>
       </div>
-      <input bind:this={imageInput} type="file" accept="image/*" multiple hidden onchange={(event) => { void filesSelected(event.currentTarget.files || []); event.currentTarget.value = ''; }} />
-      <input bind:this={fileInput} type="file" accept="image/png,image/jpeg,image/gif,image/webp,text/plain,text/markdown,text/csv,application/json,application/pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp" multiple hidden onchange={(event) => { void filesSelected(event.currentTarget.files || []); event.currentTarget.value = ''; }} />
     </form>
     {#if !readOnly && attachmentSnapshot?.items.length}
       <AttachmentProgress snapshot={attachmentSnapshot} restartDisabled={attachmentsLocked || sending} oncancel={cancelAttachmentUpload} onrestart={restartAttachmentUpload} />
@@ -729,10 +733,10 @@
     {#if !readOnly && piDelivery.uncertain}
       <div class="hint" role="status">
         <span>{piDelivery.error || (piDelivery.handed ? 'Sent to Pi — not confirmed' : 'Pi send not confirmed')}</span>
-        <button type="button" disabled={composerLocked || $securityState.locked} onclick={() => piDelivery.acknowledge()}>I checked — allow another send</button>
+        <button type="button" disabled={readOnly || $securityState.locked} onclick={() => piDelivery.acknowledge()}>I checked — allow another send</button>
       </div>
     {:else if bridgeReady && !piDelivery.pending}<p class="hint">Pi bridge: unconfirmed send, no terminal keys.</p>
-    {:else if dispatchBlocked && !blockExplained && !readOnly && !piDelivery.pending}
+    {:else if dispatchBlocked && !blockExplained && !readOnly && !deliveryBlocked}
       <p class="hint" role="status">{piPromptTarget(agent) && !piCapability ? 'For live Pi replies, enable Settings → Pi Integration, then /reload Pi.' : dispatchBlocked}</p>
     {/if}
     {#if uploadStatus}<p class:error={uploadError} class="upload-status" role="status">{uploadStatus}</p>{/if}

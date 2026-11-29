@@ -4,6 +4,7 @@ import PromptComposer from '$components/PromptComposer.svelte';
 import { relayStore } from '$lib/store';
 import { targetRefForAgent } from '$lib/resource-id';
 import { terminalInputDelivery } from '$lib/terminal-input-delivery.svelte';
+import { piPromptDelivery } from '$lib/pi-prompt.svelte';
 import { securityState } from '$lib/security';
 import type { Agent, CommandResult, TerminalFrame } from '$lib/types';
 
@@ -38,6 +39,7 @@ beforeEach(() => {
 afterEach(() => {
   terminalInputDelivery(agent).finish(false);
   terminalInputDelivery(agent).inspect(100_001);
+  piPromptDelivery(agent).finish(false);
   relayStore.connections.set(new Map());
   securityState.update((state) => ({ ...state, locked: false }));
   vi.restoreAllMocks();
@@ -80,13 +82,14 @@ describe('OpenCode agent cycling', () => {
     expect(button).toHaveAttribute('title', expect.stringContaining('Custom keybindings are not supported'));
   });
 
-  it.each(['reader', 'locked', 'disconnected', 'inventory', 'capability', 'hidden-input', 'stale', 'wrong-target', 'picker', 'approval', 'question', 'loading', 'pending', 'uncertain'] as const)('blocks cycling for %s', async (blocked) => {
+  it.each(['reader', 'locked', 'disconnected', 'inventory', 'capability', 'hidden-input', 'stale', 'wrong-target', 'picker', 'approval', 'question', 'loading', 'pending', 'uncertain', 'pi-pending', 'pi-uncertain'] as const)('blocks cycling for %s', async (blocked) => {
     const current = { ...agent,
       ...(blocked === 'approval' ? { status: 'blocked', attention_kind: 'approval' as const } : {}),
       ...(blocked === 'question' ? { status: 'blocked', attention_kind: 'question' as const } : {}),
       ...(blocked === 'loading' ? { status: 'starting' } : {}),
     };
-    const view = render(PromptComposer, { agent: current, readOnly: blocked === 'reader', locked: blocked === 'locked' });
+    securityState.update((state) => ({ ...state, locked: blocked === 'locked' }));
+    const view = render(PromptComposer, { agent: current, readOnly: blocked === 'reader' });
     const frame = freshFrame(current);
     if (blocked === 'hidden-input') frame.noEcho = true;
     if (blocked === 'stale') frame.receivedAt = 96_000;
@@ -101,6 +104,8 @@ describe('OpenCode agent cycling', () => {
     }
     if (blocked === 'pending') terminalInputDelivery(agent).begin();
     if (blocked === 'uncertain') terminalInputDelivery(agent).finish(true);
+    if (blocked === 'pi-pending') piPromptDelivery(agent).begin();
+    if (blocked === 'pi-uncertain') piPromptDelivery(agent).finish(true);
     await view.rerender({ frame });
     const button = screen.getByRole('button', { name: 'Switch agent' });
     expect(button).toBeDisabled();

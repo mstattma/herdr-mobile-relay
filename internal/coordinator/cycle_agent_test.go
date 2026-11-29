@@ -2,9 +2,8 @@ package coordinator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -16,11 +15,9 @@ import (
 
 func TestCycleAgentFreshPromptAndExactTarget(t *testing.T) {
 	composer := "Historical response about questions and permissions.\n\n  \u2503\n  \u2503\n  \u2503\n  \u2503  Plan \u00b7 Example Model ExampleProvider \u00b7 high\n  \u2579" + strings.Repeat("\u2580", 80) + "\n   /work/example  12.0K (4%)  ctrl+p commands\n"
-	for _, scenario := range []string{"normal", "home", "native draft", "permission", "question", "picker", "autocomplete", "unknown", "stale", "session changed", "read failed", "disconnected", "unauthorized", "wrong agent", "working", "targetless", "raw keys"} {
+	for _, scenario := range []string{"normal", "home", "native draft", "permission", "question", "picker", "autocomplete", "unknown", "stale", "session changed", "read failed", "disconnected", "unauthorized", "wrong agent", "working", "targetless", "raw keys", "unknown field", "wrong terminal", "wrong server", "wrong session"} {
 		t.Run(scenario, func(t *testing.T) {
-			dir := t.TempDir()
-			record := filepath.Join(dir, "writes")
-			binary := recordingSecretHerdr(t, dir, record)
+			client := newFakeBackend()
 			state := NewState(testLogger())
 			seed := &AgentState{PaneID: "pane-1", TerminalID: "terminal-1", Agent: "opencode", Status: "idle", SessionID: "ses_cycle", AttentionKind: question.AttentionChat}
 			if scenario == "wrong agent" {
@@ -56,6 +53,19 @@ func TestCycleAgentFreshPromptAndExactTarget(t *testing.T) {
 				delete(message, "target")
 			case "raw keys":
 				message["keys"] = []string{"Enter"}
+			case "unknown field":
+				message["mode"] = "build"
+			case "wrong terminal", "wrong server", "wrong session":
+				target := message["target"].(protocol.TargetRef)
+				switch scenario {
+				case "wrong terminal":
+					target.TerminalID = "terminal-other"
+				case "wrong server":
+					target.ServerSessionID = "other"
+				case "wrong session":
+					target.AgentSessionID = "ses_other"
+				}
+				message["target"] = target
 			case "disconnected":
 				state.MarkInventoryFailure(errors.New("offline"))
 			}
@@ -74,18 +84,37 @@ func TestCycleAgentFreshPromptAndExactTarget(t *testing.T) {
 			if scenario == "unauthorized" {
 				ctx = herdr.WithDispatchCheck(ctx, func() error { return errors.New("revoked") })
 			}
-			client := herdr.NewClient(binary, secretReadSocket(t, content, scenario == "read failed", afterRead))
-			defer client.Close()
-			dispatcher := NewDispatcher(client, state, nil, testLogger())
-			defer dispatcher.Close(context.Background())
-			result := dispatcher.HandleCycleAgent(ctx, message, func() {})
+			client.contents["pane-1"] = content
+			client.setHook("ReadPaneVisible", func(context.Context, fakeCall) error {
+				if afterRead != nil {
+					afterRead()
+				}
+				if scenario == "read failed" {
+					return errors.New("read failed")
+				}
+				return nil
+			})
+			dispatcher := newTestDispatcher(t, client, state)
+			raw, err := json.Marshal(message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inbound, err := protocol.DecodeFrame(raw)
+			if err != nil || inbound.Invalid {
+				t.Fatalf("decode cycle: %+v, %v", inbound, err)
+			}
+			admissions := 0
+			result := dispatcher.HandleCycleAgent(ctx, inbound, func() { admissions++ })
+			if admissions != 1 {
+				t.Fatalf("admissions = %d, want 1", admissions)
+			}
 			if scenario == "normal" || scenario == "home" || scenario == "working" {
 				if !result.OK || result.Phase != "sent" || result.Action != "cycle_agent" {
 					t.Fatalf("cycle = %+v", result)
 				}
-				invocations := recordedInvocations(t, record)
-				if !reflect.DeepEqual(invocations, [][]string{{"pane", "send-keys", "pane-1", "Tab"}}) {
-					t.Fatalf("unexpected native write: %#v", invocations)
+				want := []fakeCall{{Method: "SendKeys", Args: []any{"pane-1", []string{"Tab"}}}}
+				if got := client.callsTo("SendKeys"); !reflect.DeepEqual(got, want) {
+					t.Fatalf("unexpected native write: %#v", got)
 				}
 				if !reflect.DeepEqual(result.Data, map[string]any{"sent": true}) {
 					t.Fatalf("cycle claimed a selected mode: %#v", result.Data)
@@ -94,14 +123,10 @@ func TestCycleAgentFreshPromptAndExactTarget(t *testing.T) {
 				if result.OK {
 					t.Fatalf("unsafe cycle accepted: %+v", result)
 				}
-				if _, err := os.Stat(record); err == nil {
-					for _, invocation := range recordedInvocations(t, record) {
-						if len(invocation) < 2 || invocation[0] != "pane" || invocation[1] != "read" {
-							t.Fatalf("rejected cycle mutated terminal: %#v", invocation)
-						}
+				for _, call := range client.recorded() {
+					if call.Method != "ReadPaneVisible" {
+						t.Fatalf("rejected cycle mutated terminal: %#v", call)
 					}
-				} else if !os.IsNotExist(err) {
-					t.Fatal(err)
 				}
 			}
 		})

@@ -66,7 +66,7 @@ func TestServesAllShippedLazyChunks(t *testing.T) {
 }
 
 func TestLazyAssetsFollowOnlyReachableCurrentVersionImports(t *testing.T) {
-	h := &Handler{descriptorLoaded: true, bundleAssets: 363, lazyAssets: map[string]bool{}, files: fstest.MapFS{
+	h := &Handler{bundleAssets: 363, lazyAssets: map[string]bool{}, files: fstest.MapFS{
 		"assets/app.js":             {Data: []byte(`import("./View-363.js"); import "./Stale-364.js";`)},
 		"assets/View-363.js":        {Data: []byte(`import { x } from "./shared-363.js"; import("./Nested-363.js");`)},
 		"assets/shared-363.js":      {Data: []byte(`import "./View-363.js";`)},

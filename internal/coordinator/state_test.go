@@ -22,8 +22,9 @@ func TestInventoryFailureClearsReadinessAndPreservesStaleSnapshot(t *testing.T) 
 		t.Fatal("inventory remained ready after a failed poll")
 	}
 	status := state.InventoryStatus()
-	if status["state"] != "error" || status["stale"] != true {
-		t.Fatalf("inventory status = %+v", status)
+	if status["state"] != "error" || status["stale"] != true ||
+		status["error_code"] != "command_failed" || status["message"] != "Unable to read the current Herdr agent inventory." {
+		t.Fatalf("inventory status = %+v, want generic error with stale inventory", status)
 	}
 	if state.AgentCount() != 1 {
 		t.Fatal("failed poll discarded the last known snapshot")
@@ -293,13 +294,14 @@ func TestSamePaneIDReplacementBumpsGeneration(t *testing.T) {
 
 func TestFinishedNotificationOneShot(t *testing.T) {
 	s := testState()
+	s.CommitInventory([]*AgentState{{PaneID: "p1", Status: "working"}}, s.RevisionCounter())
+	s.CommitEvent("p1", "idle", 1000)
+	revision := s.Revision("p1")
 
-	s.CommitInventory([]*AgentState{{PaneID: "p1", Status: "idle"}}, s.RevisionCounter())
-
-	if !s.RegisterFinishedNotification("p1") {
+	if !s.RegisterFinishedNotificationForTransition("p1", revision) {
 		t.Error("first registration should return true")
 	}
-	if s.RegisterFinishedNotification("p1") {
+	if s.RegisterFinishedNotificationForTransition("p1", revision) {
 		t.Error("second registration should return false")
 	}
 }
@@ -310,7 +312,7 @@ func TestFinishedNotificationRejectsSupersededTransition(t *testing.T) {
 	s.CommitEvent("p1", "idle", 1000)
 	revision := s.Revision("p1")
 	s.CommitEvent("p1", "working", 2000)
-	if s.RegisterFinishedNotificationForTransition("p1", "idle", revision) {
+	if s.RegisterFinishedNotificationForTransition("p1", revision) {
 		t.Fatal("superseded completion registered a notification")
 	}
 }
@@ -330,8 +332,42 @@ func TestInitialDoneAndDoneSynonymsDoNotPublishCompletion(t *testing.T) {
 		t.Fatalf("false completion transition published for %q", status)
 	case <-time.After(50 * time.Millisecond):
 	}
-	if s.RegisterFinishedNotificationForTransition("p1", "completed", s.Revision("p1")) {
+	if s.RegisterFinishedNotificationForTransition("p1", s.Revision("p1")) {
 		t.Fatal("non-attention completion transition registered a notification")
+	}
+}
+
+func TestWorkingTransitionCurrentSurvivesReportsButNotGenerationChanges(t *testing.T) {
+	for _, change := range []string{"explicit bump", "session change", "pane replacement"} {
+		t.Run(change, func(t *testing.T) {
+			s := testState()
+			pane := &AgentState{PaneID: "p1", TerminalID: "terminal-1", Status: "blocked"}
+			poll := func() { s.CommitInventory([]*AgentState{pane}, s.RevisionCounter()) }
+			poll()
+			if !s.CommitEvent(pane.PaneID, "working", 1) {
+				t.Fatal("missing working transition")
+			}
+			workingRevision := s.Revision(pane.PaneID)
+			s.CommitEvent(pane.PaneID, "working", 2)
+			pane.Status = "working"
+			poll()
+			if !s.WorkingTransitionCurrent(pane.PaneID, workingRevision) {
+				t.Fatal("repeat working reports invalidated the transition")
+			}
+			switch change {
+			case "explicit bump":
+				s.BumpGeneration(pane.PaneID)
+			case "session change":
+				pane.SessionID = "session-1"
+				poll()
+			case "pane replacement":
+				pane.TerminalID = "terminal-2"
+				poll()
+			}
+			if s.WorkingTransitionCurrent(pane.PaneID, workingRevision) {
+				t.Fatal("old working transition survived a new pane generation")
+			}
+		})
 	}
 }
 
@@ -340,10 +376,10 @@ func TestFinishedRegistrationRequiresAttentionTransition(t *testing.T) {
 	s.CommitInventory([]*AgentState{{PaneID: "p1", Status: "working"}}, s.RevisionCounter())
 	s.CommitEvent("p1", "finished", 1000)
 	revision := s.Revision("p1")
-	if !s.RegisterFinishedNotificationForTransition("p1", "finished", revision) {
+	if !s.RegisterFinishedNotificationForTransition("p1", revision) {
 		t.Fatal("working-to-finished transition did not register")
 	}
-	if s.RegisterFinishedNotificationForTransition("p1", "finished", revision) {
+	if s.RegisterFinishedNotificationForTransition("p1", revision) {
 		t.Fatal("completion transition registered twice")
 	}
 }
@@ -357,7 +393,7 @@ func TestCompletionRegistrationSurvivesDoneSynonymRedraw(t *testing.T) {
 	if !s.CompletionCurrent("p1", completionRevision) {
 		t.Fatal("done-synonym redraw invalidated the real completion cycle")
 	}
-	if !s.RegisterFinishedNotificationForTransition("p1", "done", completionRevision) {
+	if !s.RegisterFinishedNotificationForTransition("p1", completionRevision) {
 		t.Fatal("real completion could not register after a done-synonym redraw")
 	}
 }
@@ -424,14 +460,14 @@ func TestBlockedClassificationStartsUnknownAndCommitsUnderEventGuards(t *testing
 		len(blocked.Options) != 0 || blocked.Interaction != nil {
 		t.Fatalf("initial blocked state = %+v, want unknown without controls", blocked)
 	}
-	generation := uint64(s.Generation("p1"))
+	generation := s.Generation("p1")
 	classification := question.Classification{
 		Kind:    question.AttentionApproval,
 		Command: "make check",
 		Options: []string{"Approve", "Reject"},
 	}
-	current, ok := s.CommitAttentionClassification(
-		"p1", blocked.BlockedEventID, generation, s.ContentRevision("p1"), classification,
+	current, _, ok := s.CommitAttentionClassification(
+		"p1", blocked.BlockedEventID, generation, s.ContentRevision("p1"), classification, "",
 	)
 	if !ok || current.AttentionKind != question.AttentionApproval ||
 		len(current.Options) != 2 || current.StateRevision == blocked.StateRevision {
@@ -439,8 +475,8 @@ func TestBlockedClassificationStartsUnknownAndCommitsUnderEventGuards(t *testing
 	}
 
 	s.CommitEvent("p1", "working", 2000)
-	if _, ok := s.CommitAttentionClassification(
-		"p1", blocked.BlockedEventID, generation, s.ContentRevision("p1"), classification,
+	if _, _, ok := s.CommitAttentionClassification(
+		"p1", blocked.BlockedEventID, generation, s.ContentRevision("p1"), classification, "",
 	); ok {
 		t.Fatal("stale blocked classification committed after the status changed")
 	}
@@ -457,16 +493,16 @@ func TestInflightPollPreservesNewerBlockedClassification(t *testing.T) {
 	token := s.BeginPoll()
 	s.CommitEvent("p1", "blocked", 1000)
 	blocked, _ := s.Agent("p1")
-	if _, ok := s.CommitAttentionClassification(
+	if _, _, ok := s.CommitAttentionClassification(
 		"p1",
 		blocked.BlockedEventID,
-		uint64(s.Generation("p1")),
+		s.Generation("p1"),
 		s.ContentRevision("p1"),
 		question.Classification{
 			Kind:    question.AttentionApproval,
 			Command: "make check",
 			Options: []string{"Approve", "Reject"},
-		},
+		}, "",
 	); !ok {
 		t.Fatal("classification setup failed")
 	}
@@ -489,15 +525,15 @@ func TestTopologyCommitPreservesCurrentStatusAndAttention(t *testing.T) {
 	s.CommitInventory([]*AgentState{{PaneID: "p1", Agent: "codex", Status: "working"}}, 0)
 	s.CommitEvent("p1", "blocked", 1000)
 	blocked, _ := s.Agent("p1")
-	if _, ok := s.CommitAttentionClassification(
+	if _, _, ok := s.CommitAttentionClassification(
 		"p1",
 		blocked.BlockedEventID,
-		uint64(s.Generation("p1")),
+		s.Generation("p1"),
 		s.ContentRevision("p1"),
 		question.Classification{
 			Kind:    question.AttentionApproval,
 			Options: []string{"Approve", "Reject"},
-		},
+		}, "",
 	); !ok {
 		t.Fatal("classification setup failed")
 	}
@@ -554,7 +590,7 @@ func TestAttentionRevisionIgnoresUnrelatedPollChanges(t *testing.T) {
 		ActivitySeq:   1,
 	}}, 0)
 	blocked, _ := s.Agent("p1")
-	generation := uint64(s.Generation("p1"))
+	generation := s.Generation("p1")
 	attentionRevision := s.AttentionRevision("p1")
 
 	s.CommitInventory([]*AgentState{{
@@ -621,7 +657,7 @@ func TestBlockedClassificationChangeTriggersAndChatSuppressesIdleCompletion(t *t
 	if !s.CompletionCurrent("p1", chat.StateRevision) {
 		t.Fatal("chat classification did not establish a completion transition")
 	}
-	if !s.RegisterFinishedNotificationForTransition("p1", "blocked", chat.StateRevision) {
+	if !s.RegisterFinishedNotificationForTransition("p1", chat.StateRevision) {
 		t.Fatal("chat completion could not register its notification")
 	}
 

@@ -1,7 +1,6 @@
 package conversation
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -14,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/0cv/herdr-mobile-relay/internal/agentkind"
 )
 
 const (
@@ -25,7 +26,6 @@ const (
 	maxGrokRecordBytes  = maxConversationBytes
 	maxGrokSummaryBytes = 256 * 1024
 	maxGrokTitleBytes   = 400
-	grokCancelInterval  = 1024
 )
 
 // grokProjectDirName mirrors Rust urlencoding::encode, which Grok uses for
@@ -267,9 +267,9 @@ func (p *grokProjector) apply(line []byte, offset int64) {
 	case "agent_message_chunk":
 		p.applyAgent(update, offset, timestamp)
 	case "tool_call":
-		p.applyToolCall(update, offset, timestamp)
+		p.applyToolCall(update, line, offset, timestamp)
 	case "tool_call_update":
-		p.applyToolUpdate(update)
+		p.applyToolUpdate(update, line)
 	case "rewind_marker":
 		p.applyRewind(update, offset)
 	default:
@@ -378,7 +378,7 @@ func (p *grokProjector) applyAgent(update grokUpdate, offset int64, timestamp st
 	appendGrokText(p.assistant, block.Text)
 }
 
-func (p *grokProjector) applyToolCall(update grokUpdate, offset int64, timestamp string) {
+func (p *grokProjector) applyToolCall(update grokUpdate, line []byte, offset int64, timestamp string) {
 	p.user = nil
 	p.turns.close()
 	id := strings.TrimSpace(update.ToolCallID)
@@ -392,6 +392,7 @@ func (p *grokProjector) applyToolCall(update grokUpdate, offset int64, timestamp
 	// Text after a tool call belongs to a later message.
 	p.assistant.acceptsText = false
 	tool := newToolActivity(id, update.Title, grokRawJSON(update.RawInput))
+	tool.ambiguousEditInput = grokAmbiguousEditInput(tool, line)
 	p.assistant.entry.Tools = append(p.assistant.entry.Tools, tool)
 	p.tools[id] = toolLocation{entry: p.assistant.index, tool: len(p.assistant.entry.Tools) - 1}
 }
@@ -399,7 +400,7 @@ func (p *grokProjector) applyToolCall(update grokUpdate, offset int64, timestamp
 // applyToolUpdate associates results by toolCallId, so parallel results that
 // arrive out of order still reach their own call. The last status and the
 // last non-empty output win.
-func (p *grokProjector) applyToolUpdate(update grokUpdate) {
+func (p *grokProjector) applyToolUpdate(update grokUpdate, line []byte) {
 	location, ok := p.tools[strings.TrimSpace(update.ToolCallID)]
 	if !ok {
 		return
@@ -410,6 +411,7 @@ func (p *grokProjector) applyToolUpdate(update grokUpdate) {
 			var truncated bool
 			tool.Input, truncated = clampText(sanitizeText(input), maxEntryBytes/2)
 			tool.Truncated = tool.Truncated || truncated
+			tool.ambiguousEditInput = grokAmbiguousEditInput(*tool, line)
 		}
 	}
 	if update.Status != "" {
@@ -425,6 +427,14 @@ func (p *grokProjector) applyToolUpdate(update grokUpdate) {
 	var truncated bool
 	tool.Output, truncated = clampText(output, maxEntryBytes)
 	tool.Truncated = tool.Truncated || truncated
+}
+
+func grokAmbiguousEditInput(tool ToolActivity, line []byte) bool {
+	if tool.Input == "" || tool.Truncated || editInputFor(agentkind.Grok, tool.Name) == (editInput{}) {
+		return false
+	}
+	params := decodeRawJSONFields(line)["params"]
+	return !validEditToolJSON(decodeRawJSONFields(params)["update"])
 }
 
 // grokToolOutput prefers the text blocks Grok renders; when there are none
@@ -568,7 +578,15 @@ func captureGrokUpdates(ctx context.Context, location Location, cursor browseCur
 	}
 	defer file.Close()
 	digest := sha256.New()
-	projection, err := projectGrokUpdates(ctx, io.TeeReader(io.NewSectionReader(file, 0, info.Size()), digest))
+	records, err := NewJSONLRecordReader(ctx, file, 0, info.Size(), maxGrokRecordBytes, nil)
+	if err != nil {
+		return grokProjection{}, "", "", 0, err
+	}
+	records.SetDigestWriter(digest)
+	projection, err := projectGrokUpdates(records)
+	if errors.Is(err, errJSONLSourceTruncated) {
+		return grokProjection{}, "", "", 0, errGrokSourceChanged
+	}
 	if err != nil {
 		return grokProjection{}, "", "", 0, err
 	}
@@ -607,67 +625,24 @@ func captureGrokUpdates(ctx context.Context, location Location, cursor browseCur
 	return projection, fmt.Sprintf("%x", revision), capturedDigest, info.Size(), nil
 }
 
-func projectGrokUpdates(ctx context.Context, source io.Reader) (grokProjection, error) {
-	reader := bufio.NewReaderSize(source, 256*1024)
+func projectGrokUpdates(records *JSONLRecordReader) (grokProjection, error) {
 	projector := newGrokProjector()
-	var line []byte
-	var offset int64
-	for count := 0; ; count++ {
-		if count%grokCancelInterval == 0 {
-			if err := ctx.Err(); err != nil {
-				return grokProjection{}, err
-			}
-		}
-		start := offset
-		var consumed int64
-		var oversized, complete bool
-		var err error
-		line, consumed, oversized, complete, err = readGrokLine(reader, line)
-		offset += consumed
-		if err != nil && !errors.Is(err, io.EOF) {
-			return grokProjection{}, err
-		}
-		switch {
-		case oversized:
-			projector.oversized++
-		case len(line) == 0:
-		case !complete && !json.Valid(line):
-			// A trailing record still being written is not corruption.
-		default:
-			projector.apply(line, start)
-		}
+	for {
+		record, err := records.Next()
 		if errors.Is(err, io.EOF) {
 			return projector.finish(), nil
 		}
-	}
-}
-
-// readGrokLine returns the next line without its newline, how many bytes it
-// consumed, whether it exceeded maxGrokRecordBytes (its content is then
-// discarded), and whether it ended with a newline.
-func readGrokLine(reader *bufio.Reader, buffer []byte) ([]byte, int64, bool, bool, error) {
-	buffer = buffer[:0]
-	var consumed int64
-	oversized := false
-	for {
-		chunk, err := reader.ReadSlice('\n')
-		consumed += int64(len(chunk))
-		if !oversized {
-			if len(buffer)+len(chunk) > maxGrokRecordBytes+1 {
-				oversized = true
-				buffer = buffer[:0]
-			} else {
-				buffer = append(buffer, chunk...)
-			}
+		if err != nil {
+			return grokProjection{}, err
 		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
+		switch {
+		case record.Oversized:
+			projector.oversized++
+		case !record.Complete:
+			// A trailing record still being written is not corruption.
+		default:
+			projector.apply(record.Raw, record.Start)
 		}
-		complete := err == nil
-		if complete && !oversized {
-			buffer = buffer[:len(buffer)-1]
-		}
-		return bytes.TrimSpace(buffer), consumed, oversized, complete, err
 	}
 }
 
@@ -702,32 +677,20 @@ func validGrokCursor(before string) bool {
 	return err == nil && value >= 0
 }
 
-func (r *Reader) readGrokFor(project ProjectContext, sessionID, before string, limit int) (Page, error) {
+func (r *Reader) readGrokFor(project ProjectContext, sessionID string, limit int) ([]Entry, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if !safeSessionID(sessionID) {
-		return unavailableCode("invalid_session", "This agent has not reported a conversation session yet."), nil
-	}
-	if !validGrokCursor(before) {
-		return unavailableCode("invalid_cursor", "This conversation page cursor is invalid."), nil
-	}
-	if limit < 1 {
-		limit = defaultPageSize
-	}
-	if limit > maxPageSize {
-		limit = maxPageSize
+		return nil, ErrUnavailable
 	}
 	location := r.LocateWithProject("grok", project, sessionID)
 	if location.Path == "" {
-		return unavailableCode("invalid_session", "No conversation log is available for this session."), nil
+		return nil, ErrUnavailable
 	}
 	projection, err := parseGrokUpdates(context.Background(), location)
 	if err != nil {
-		return Page{}, fmt.Errorf("read conversation log: %w", err)
+		return nil, fmt.Errorf("read conversation log: %w", err)
 	}
-	page, hasMore, total, ok := grokPage(projection.Entries, before, limit)
-	if !ok {
-		return unavailableCode("invalid_cursor", "This conversation page cursor is invalid."), nil
-	}
+	page := latest(projection.Entries, limit)
 	normalizeEntriesForResponse(page)
-	return Page{Available: true, Entries: page, HasMore: hasMore, Total: total, SourceCorrupt: projection.Corrupt > 0}, nil
+	return page, nil
 }
